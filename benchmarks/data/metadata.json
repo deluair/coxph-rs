@@ -1,0 +1,124 @@
+{
+  "seed": 42,
+  "target_censor_rate": 0.35,
+  "covariates": [
+    "le_birth_yr",
+    "se_le_birth_yr",
+    "bene_avg_age",
+    "bene_avg_risk_scre",
+    "avg_los_days",
+    "stays_per_bene",
+    "log_bene_cnt",
+    "pymt_per_day_100",
+    "allowed_charge_ratio",
+    "cost_share_ratio",
+    "dual_pct",
+    "treatment"
+  ],
+  "le_birth_yr_quartiles": [
+    76.2,
+    79.0,
+    81.5
+  ],
+  "beta_readmit_std": [
+    -0.14,
+    0.04,
+    0.16,
+    0.26,
+    0.11,
+    0.22,
+    -0.06,
+    -0.05,
+    -0.04,
+    0.08,
+    0.13,
+    -0.38
+  ],
+  "beta_death_std": [
+    -0.28,
+    0.05,
+    0.34,
+    0.3,
+    0.14,
+    0.12,
+    -0.04,
+    -0.03,
+    -0.03,
+    0.07,
+    0.15,
+    -0.12
+  ],
+  "real_data_anchor": {
+    "usaleep_rows": 20000,
+    "usaleep_states": 14,
+    "usaleep_period": [
+      "2010-2015"
+    ],
+    "usaleep_le_mean": 78.775585,
+    "usaleep_le_std": 3.9694966189398624,
+    "hrrp_total_rows": 13837,
+    "hrrp_provider_rows_all_states": 13784,
+    "hrrp_provider_rows_matched_14_states": 3818,
+    "hrrp_data_year": [
+      2024
+    ],
+    "hrrp_srvc_ctgry": [
+      "SNF"
+    ],
+    "hrrp_dual_pct_missing_imputed": 990,
+    "hrrp_dual_pct_global_median": 44.0,
+    "hrrp_rrl_pct_missing_omitted": 1808
+  },
+  "parity": {
+    "n_obs": 2000,
+    "p_covariates": 12,
+    "n_primary": 830,
+    "n_competing": 470,
+    "n_censored": 700,
+    "primary_pct": 41.5,
+    "competing_pct": 23.5,
+    "censor_pct": 35.0,
+    "calibrated_censor_rate": 0.11040427840976251,
+    "unique_times": 1383,
+    "unique_primary_event_times": 690,
+    "time_min": 0.0027397260273972603,
+    "time_median": 2.043835616438356,
+    "time_q75": 4.328767123287672,
+    "time_max": 32.03013698630137,
+    "stratum_counts": {
+      "0": 504,
+      "1": 472,
+      "2": 515,
+      "3": 509
+    },
+    "condition_number_std": 3.3699662122750085,
+    "path": "/tmp/rust-econ-fleet/repos/coxph-rs/benchmarks/data/parity.csv",
+    "bytes": 241504
+  },
+  "scale": {
+    "n_obs": 100000,
+    "p_covariates": 12,
+    "n_primary": 41772,
+    "n_competing": 23228,
+    "n_censored": 35000,
+    "primary_pct": 41.772,
+    "competing_pct": 23.227999999999998,
+    "censor_pct": 35.0,
+    "calibrated_censor_rate": 0.10901502273939935,
+    "unique_times": 6470,
+    "unique_primary_event_times": 4972,
+    "time_min": 0.0027397260273972603,
+    "time_median": 2.0273972602739727,
+    "time_q75": 4.328767123287672,
+    "time_max": 50.156164383561645,
+    "stratum_counts": {
+      "0": 24983,
+      "1": 24532,
+      "2": 25268,
+      "3": 25217
+    },
+    "condition_number_std": 3.327885012549581,
+    "path": "/tmp/rust-econ-fleet/repos/coxph-rs/benchmarks/data/scale.csv",
+    "bytes": 12217127
+  }
+}
