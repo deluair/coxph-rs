@@ -1390,6 +1390,40 @@ fn run_bench(args: &ParsedArgs) -> Result<JsonValue> {
         .fold(f64::NEG_INFINITY, f64::max);
     let mean_fit_ms = warm_fit_runs_ms.iter().sum::<f64>() / (runs as f64);
 
+    // Measure 1-thread baseline for threads_scaling (1 vs N threads) on the warm dataset.
+    let (threads_1_ms, threads_1_runs_ms) = if threads > 1 {
+        let cox_cfg_1t = CoxConfig {
+            n_threads: 1,
+            ..cox_cfg.clone()
+        };
+        let mut runs_1t = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let _ = fit_coxph(&ds.survival, &cox_cfg_1t)?;
+            runs_1t.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        (median_f64(&runs_1t), runs_1t)
+    } else {
+        (median_fit_ms, warm_fit_runs_ms.clone())
+    };
+    let scaling_speedup = if median_fit_ms > 0.0 {
+        threads_1_ms / median_fit_ms
+    } else {
+        1.0
+    };
+    let mut scaling_entries = vec![("1".to_string(), JsonValue::Float(threads_1_ms))];
+    if threads > 1 {
+        scaling_entries.push((threads.to_string(), JsonValue::Float(median_fit_ms)));
+    }
+    scaling_entries.push(("threads_1_ms".to_string(), JsonValue::Float(threads_1_ms)));
+    scaling_entries.push(("threads_n_ms".to_string(), JsonValue::Float(median_fit_ms)));
+    scaling_entries.push(("n_threads".to_string(), JsonValue::UInt(threads)));
+    scaling_entries.push(("speedup_x".to_string(), JsonValue::Float(scaling_speedup)));
+    scaling_entries.push((
+        "runs_1_ms".to_string(),
+        JsonValue::float_array(&threads_1_runs_ms),
+    ));
+
     // Auxiliary real timings for KM + RMST (+ Fine-Gray if competing risks present).
     let t_km = Instant::now();
     let km = kaplan_meier(&ds.survival_unstratified, &NonparametricConfig::default())?;
@@ -1423,6 +1457,14 @@ fn run_bench(args: &ParsedArgs) -> Result<JsonValue> {
             JsonValue::float_array(&warm_fit_runs_ms),
         ),
         ("median_ms".to_string(), JsonValue::Float(median_fit_ms)),
+        (
+            "scale_ms_median".to_string(),
+            JsonValue::Float(median_fit_ms),
+        ),
+        (
+            "threads_scaling".to_string(),
+            JsonValue::Object(scaling_entries),
+        ),
         (
             "median_e2e_ms".to_string(),
             JsonValue::Float(cold_io_ms + median_fit_ms),

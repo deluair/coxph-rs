@@ -1,20 +1,27 @@
 //! Fine & Gray (1999) subdistribution hazards competing-risks regression with IPCW weights.
 //!
 //! Uses exact algebraic factorization of IPCW weights $w_j(t) = \hat{G}(t^-) / \hat{G}(T_j^-)$
-//! with contiguous ascending-time storage, zero-allocation Newton workspaces, 4x-unrolled
-//! SIMD reductions, and multi-core `std::thread::scope` parallel prefix/suffix scans to
-//! evaluate the pseudo-partial log-likelihood, score, observed information, and
-//! Fine-Gray asymptotic sandwich variance in $O(N \log N + N p^2)$.
+//! with fused standardize-and-pack ascending-time storage, 4-row register-tiled symmetric
+//! rank-k kernels, single-pass primary-interval bucketed risk-set aggregation (eliminating
+//! redundant $O(N p^2)$ passes), persistent `std::sync::Barrier` worker pools via
+//! `std::thread::scope`, zero-allocation Newton workspaces, and $O(N p)$ Fine-Gray
+//! asymptotic sandwich variance.
+
+use std::sync::{Barrier, Mutex};
 
 use crate::cox::{resolve_threads, ChiSquareTest, TieHandling};
 use crate::data::{CompetingRisksData, SurvivalData};
 use crate::error::{CoxphError, Result};
 use crate::linalg::{
-    add_outer_upper_unrolled4, axpy_unrolled4, dot_unrolled4, invert_symmetric, solve_spd_damped,
-    solve_spd_or_pivoted, standardize_columns_strict_parallel, Matrix,
+    accum_batch_s0_s1, accum_batch_s0_s1_s2_upper, accum_batch_s1_s2_upper_tiled,
+    accum_batch_s2_upper, axpy_unrolled4, column_stats_strict_parallel, dot_unrolled4,
+    invert_symmetric, solve_spd_damped, solve_spd_or_pivoted, Matrix,
 };
 use crate::nonparametric::{kaplan_meier, NonparametricConfig};
 use crate::stats::{chi2_sf, normal_quantile, normal_two_sided_p, NeumaierSum};
+
+/// Memory budget (bytes) for single-pass primary-interval bucket caches.
+const MAX_FG_BUCKET_BYTES: usize = 32 * 1024 * 1024;
 
 /// Configuration for Fine-Gray subdistribution hazards regression.
 #[derive(Debug, Clone)]
@@ -150,6 +157,13 @@ impl FineGrayFit {
 }
 
 #[derive(Clone, Copy)]
+struct FgSortItem {
+    time: f64,
+    status: u8,
+    idx: usize,
+}
+
+#[derive(Clone, Copy)]
 struct TimeBlock {
     time: f64,
     g_left: f64,
@@ -157,6 +171,8 @@ struct TimeBlock {
     start: usize,
     end: usize,
     primary_idx: Option<usize>,
+    act_bucket: usize,
+    comp_bucket: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -167,14 +183,73 @@ struct FgChunk {
     obs_end: usize,
     pm_start: usize,
     pm_end: usize,
+    n_tie_pm: usize,
 }
 
-struct FgWorkerScratch {
+/// Compact per-chunk primary-interval bucket buffers for $O(p)$ Abel-summation Fine-Gray
+/// (8x smaller than storing `act_b2`/`comp_b2`/`ev_d2` matrices).
+struct FgBucketCache {
+    pm_count: usize,
+    act_b0: Vec<f64>,
+    act_b1: Vec<f64>,
+    comp_b0: Vec<f64>,
+    comp_b1: Vec<f64>,
+    spill_comp0: f64,
+    spill_comp1: Vec<f64>,
+    spill_act0: f64,
+    spill_act1: Vec<f64>,
+    g_pm: Vec<f64>,
+    ev_w: Vec<f64>,
+    ev_eta: Vec<f64>,
+    ev_d_count: Vec<usize>,
+    ev_tie_idx: Vec<usize>,
+    ev_d0: Vec<f64>,
+    ev_d1: Vec<f64>,
+    pref_h_act: Vec<f64>,
+    suff_h_comp: Vec<f64>,
+}
+
+impl FgBucketCache {
+    fn new(pm_count: usize, n_tie_pm: usize, p: usize, ties: TieHandling) -> Self {
+        let tie_cap = if ties == TieHandling::Efron {
+            n_tie_pm
+        } else {
+            0
+        };
+        Self {
+            pm_count,
+            act_b0: vec![0.0; pm_count],
+            act_b1: vec![0.0; pm_count * p],
+            comp_b0: vec![0.0; pm_count],
+            comp_b1: vec![0.0; pm_count * p],
+            spill_comp0: 0.0,
+            spill_comp1: vec![0.0; p],
+            spill_act0: 0.0,
+            spill_act1: vec![0.0; p],
+            g_pm: vec![0.0; pm_count],
+            ev_w: vec![0.0; pm_count],
+            ev_eta: vec![0.0; pm_count],
+            ev_d_count: vec![0usize; pm_count],
+            ev_tie_idx: vec![usize::MAX; pm_count],
+            ev_d0: vec![0.0; tie_cap],
+            ev_d1: vec![0.0; tie_cap * p],
+            pref_h_act: vec![0.0; pm_count + 1],
+            suff_h_comp: vec![0.0; pm_count + 1],
+        }
+    }
+}
+
+struct FgChunkState {
+    etas: Vec<f64>,
+    r_vals: Vec<f64>,
+    w_tilde: Vec<f64>,
     max_eta: f64,
-    ok: bool,
     chunk_comp_s0: f64,
     chunk_comp_s1: Vec<f64>,
     chunk_comp_s2: Vec<f64>,
+    spill_comp0: f64,
+    spill_comp1: Vec<f64>,
+    spill_comp2: Vec<f64>,
     chunk_act_s0: f64,
     chunk_act_s1: Vec<f64>,
     chunk_act_s2: Vec<f64>,
@@ -184,6 +259,9 @@ struct FgWorkerScratch {
     init_act_s0: f64,
     init_act_s1: Vec<f64>,
     init_act_s2: Vec<f64>,
+    comp_s0_fb: Vec<f64>,
+    comp_s1_fb: Vec<f64>,
+    comp_s2_fb: Vec<f64>,
     comp_s1: Vec<NeumaierSum>,
     comp_s2: Vec<NeumaierSum>,
     act_s1: Vec<NeumaierSum>,
@@ -199,22 +277,36 @@ struct FgWorkerScratch {
     delta_x: Vec<f64>,
     s1_t: Vec<f64>,
     s2_t: Vec<f64>,
+    neg_vecs: Vec<f64>,
+    neg_ws: Vec<f64>,
+    pos_s1: Vec<f64>,
+    pos_s2: Vec<f64>,
+    neg_s2: Vec<f64>,
     score_acc: Vec<NeumaierSum>,
     omega_acc: Vec<NeumaierSum>,
     ll_out: f64,
     score_out: Vec<f64>,
     omega_out: Vec<f64>,
+    pos_omega_out: Vec<f64>,
+    neg_omega_out: Vec<f64>,
+    buckets: Option<FgBucketCache>,
 }
 
-impl FgWorkerScratch {
-    fn new(p: usize) -> Self {
+impl FgChunkState {
+    fn new(obs_count: usize, pm_count: usize, p: usize, buckets: Option<FgBucketCache>) -> Self {
         let tri_len = p * (p + 1) / 2;
+        let use_fb = buckets.is_none();
         Self {
+            etas: vec![0.0; obs_count],
+            r_vals: vec![0.0; obs_count],
+            w_tilde: vec![0.0; obs_count],
             max_eta: f64::NEG_INFINITY,
-            ok: true,
             chunk_comp_s0: 0.0,
             chunk_comp_s1: vec![0.0; p],
             chunk_comp_s2: vec![0.0; tri_len],
+            spill_comp0: 0.0,
+            spill_comp1: vec![0.0; p],
+            spill_comp2: vec![0.0; tri_len],
             chunk_act_s0: 0.0,
             chunk_act_s1: vec![0.0; p],
             chunk_act_s2: vec![0.0; tri_len],
@@ -224,6 +316,21 @@ impl FgWorkerScratch {
             init_act_s0: 0.0,
             init_act_s1: vec![0.0; p],
             init_act_s2: vec![0.0; tri_len],
+            comp_s0_fb: if use_fb {
+                vec![0.0; pm_count]
+            } else {
+                Vec::new()
+            },
+            comp_s1_fb: if use_fb {
+                vec![0.0; pm_count * p]
+            } else {
+                Vec::new()
+            },
+            comp_s2_fb: if use_fb {
+                vec![0.0; pm_count * tri_len]
+            } else {
+                Vec::new()
+            },
             comp_s1: vec![NeumaierSum::new(); p],
             comp_s2: vec![NeumaierSum::new(); tri_len],
             act_s1: vec![NeumaierSum::new(); p],
@@ -239,322 +346,985 @@ impl FgWorkerScratch {
             delta_x: vec![0.0; p],
             s1_t: vec![0.0; p],
             s2_t: vec![0.0; tri_len],
+            neg_vecs: vec![0.0; 64 * p],
+            neg_ws: vec![0.0; 64],
+            pos_s1: vec![0.0; p],
+            pos_s2: vec![0.0; tri_len],
+            neg_s2: vec![0.0; tri_len],
             score_acc: vec![NeumaierSum::new(); p],
             omega_acc: vec![NeumaierSum::new(); tri_len],
             ll_out: 0.0,
             score_out: vec![0.0; p],
             omega_out: vec![0.0; tri_len],
+            pos_omega_out: vec![0.0; tri_len],
+            neg_omega_out: vec![0.0; tri_len],
+            buckets,
         }
     }
 }
 
-struct FgWorkspace {
-    etas: Vec<f64>,
-    r_vals: Vec<f64>,
-    max_eta: f64,
-    comp_s0: Vec<f64>,
-    comp_s1: Vec<f64>,
-    comp_s2: Vec<f64>,
-    pref_c1: Vec<NeumaierSum>,
-    pref_c2: Vec<NeumaierSum>,
-    suff_a1: Vec<NeumaierSum>,
-    suff_a2: Vec<NeumaierSum>,
-    red_score: Vec<NeumaierSum>,
-    red_omega: Vec<NeumaierSum>,
-    workers: Vec<FgWorkerScratch>,
-}
-
-impl FgWorkspace {
-    fn new(n: usize, m_primary: usize, p: usize, n_chunks: usize) -> Self {
-        let tri_len = p * (p + 1) / 2;
-        Self {
-            etas: vec![0.0; n],
-            r_vals: vec![0.0; n],
-            max_eta: f64::NEG_INFINITY,
-            comp_s0: vec![0.0; m_primary],
-            comp_s1: vec![0.0; m_primary * p],
-            comp_s2: vec![0.0; m_primary * tri_len],
-            pref_c1: vec![NeumaierSum::new(); p],
-            pref_c2: vec![NeumaierSum::new(); tri_len],
-            suff_a1: vec![NeumaierSum::new(); p],
-            suff_a2: vec![NeumaierSum::new(); tri_len],
-            red_score: vec![NeumaierSum::new(); p],
-            red_omega: vec![NeumaierSum::new(); tri_len],
-            workers: (0..n_chunks.max(1))
-                .map(|_| FgWorkerScratch::new(p))
-                .collect(),
-        }
-    }
-}
-
-/// Evaluates a contiguous chunk of Fine-Gray time blocks (both forward competing snapshot
-/// and backward active sweep + likelihood/score/information), reusing `wb` with zero allocations.
 #[allow(clippy::too_many_arguments)]
-fn eval_fg_chunk_full(
+#[inline]
+fn add_fg_primary_contribution(
+    ties: TieHandling,
+    d_count: usize,
+    w_ev: f64,
+    sum_w_eta_shifted: f64,
+    sum_w_x: &[f64],
+    s0_tilde: f64,
+    s1_t: &[f64],
+    s2_t: &[f64],
+    d0: f64,
+    d1: &[f64],
+    d2: &[f64],
+    p: usize,
+    xbar: &mut [f64],
+    delta_x: &mut [f64],
+    ll: &mut NeumaierSum,
+    score_acc: &mut [NeumaierSum],
+    omega_acc: &mut [NeumaierSum],
+) -> bool {
+    if !s0_tilde.is_finite() || s0_tilde <= 0.0 {
+        return false;
+    }
+
+    if ties == TieHandling::Breslow || d_count == 1 {
+        ll.add(sum_w_eta_shifted - w_ev * s0_tilde.ln());
+        let inv_s0 = 1.0 / s0_tilde;
+        for j in 0..p {
+            let xbj = s1_t[j] * inv_s0;
+            xbar[j] = xbj;
+            score_acc[j].add(sum_w_x[j] - w_ev * xbj);
+        }
+        let mut t_idx = 0usize;
+        for j in 0..p {
+            let xbj = xbar[j];
+            for &xbk in &xbar[j..p] {
+                omega_acc[t_idx].add(w_ev * (s2_t[t_idx] * inv_s0 - xbj * xbk));
+                t_idx += 1;
+            }
+        }
+        return true;
+    }
+
+    let inv_d = 1.0 / (d_count as f64);
+    let w_bar = w_ev * inv_d;
+    ll.add(sum_w_eta_shifted);
+    for j in 0..p {
+        score_acc[j].add(sum_w_x[j]);
+    }
+
+    let rho = d0 / s0_tilde;
+    if d_count >= 3 && rho <= 0.5 {
+        let inv_s0 = 1.0 / s0_tilde;
+        let mut a0_sum = 0.0;
+        let mut a1_sum = 0.0;
+        let mut a2_sum = 0.0;
+        let mut ll_tie_corr = 0.0;
+        let ln_s0 = s0_tilde.ln();
+        for l in 0..d_count {
+            let phi = (l as f64) * inv_d;
+            let prod = phi * rho;
+            let denom_rel = 1.0 - prod;
+            if !denom_rel.is_finite() || denom_rel <= 0.0 {
+                return false;
+            }
+            let inv_rel = 1.0 / denom_rel;
+            let psi = phi * inv_rel;
+            ll_tie_corr += (-prod).ln_1p();
+            a0_sum += inv_rel;
+            a1_sum += psi;
+            a2_sum += psi * psi;
+        }
+        let d_f = d_count as f64;
+        ll.add(-w_bar * (d_f * ln_s0 + ll_tie_corr));
+
+        let c0 = a0_sum * inv_s0;
+        let c1 = a1_sum * inv_s0;
+        for j in 0..p {
+            let xs_j = s1_t[j] * inv_s0;
+            let del_j = d1[j] * inv_s0 - rho * xs_j;
+            xbar[j] = xs_j;
+            delta_x[j] = del_j;
+            score_acc[j].add(-w_bar * (d_f * xs_j - a1_sum * del_j));
+        }
+        let mut t_idx = 0usize;
+        for j in 0..p {
+            let xs_j = xbar[j];
+            let del_j = delta_x[j];
+            for k in j..p {
+                let xs_k = xbar[k];
+                let del_k = delta_x[k];
+                let first = c0 * s2_t[t_idx] - c1 * d2[t_idx];
+                let second = d_f * xs_j * xs_k - a1_sum * (xs_j * del_k + del_j * xs_k)
+                    + a2_sum * del_j * del_k;
+                omega_acc[t_idx].add(w_bar * (first - second));
+                t_idx += 1;
+            }
+        }
+    } else {
+        for l in 0..d_count {
+            let phi = (l as f64) * inv_d;
+            let a0 = s0_tilde - phi * d0;
+            if !a0.is_finite() || a0 <= 0.0 {
+                return false;
+            }
+            ll.add(-w_bar * a0.ln());
+            let inv_a0 = 1.0 / a0;
+            for j in 0..p {
+                let xbj = (s1_t[j] - phi * d1[j]) * inv_a0;
+                xbar[j] = xbj;
+                score_acc[j].add(-w_bar * xbj);
+            }
+            let mut t_idx = 0usize;
+            for j in 0..p {
+                let xbj = xbar[j];
+                for &xbk in &xbar[j..p] {
+                    let a2_jk = s2_t[t_idx] - phi * d2[t_idx];
+                    omega_acc[t_idx].add(w_bar * (a2_jk * inv_a0 - xbj * xbk));
+                    t_idx += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn eval_fg_abel_scalars(
+    ties: TieHandling,
+    d_count: usize,
+    w_ev: f64,
+    sum_w_eta_shifted: f64,
+    s0_tilde: f64,
+    d0: f64,
+    ll: &mut NeumaierSum,
+) -> Option<(f64, f64, f64, f64, f64)> {
+    if !s0_tilde.is_finite() || s0_tilde <= 0.0 {
+        return None;
+    }
+    if ties == TieHandling::Breslow || d_count == 1 {
+        ll.add(sum_w_eta_shifted - w_ev * s0_tilde.ln());
+        let inv_s0 = 1.0 / s0_tilde;
+        let c0 = w_ev * inv_s0;
+        let a0 = c0 * inv_s0;
+        return Some((c0, 0.0, a0, 0.0, 0.0));
+    }
+    let inv_d = 1.0 / (d_count as f64);
+    let w_bar = w_ev * inv_d;
+    ll.add(sum_w_eta_shifted);
+    let rho = d0 / s0_tilde;
+    if d_count >= 3 && rho <= 0.5 {
+        let inv_s0 = 1.0 / s0_tilde;
+        let inv_s0_2 = inv_s0 * inv_s0;
+        let mut c0_sum = 0.0;
+        let mut c1_sum = 0.0;
+        let mut a0_sum = 0.0;
+        let mut a1_sum = 0.0;
+        let mut a2_sum = 0.0;
+        let mut ll_tie_corr = 0.0;
+        for l in 0..d_count {
+            let phi = (l as f64) * inv_d;
+            let prod = phi * rho;
+            let denom_rel = 1.0 - prod;
+            if !denom_rel.is_finite() || denom_rel <= 0.0 {
+                return None;
+            }
+            let inv_rel = 1.0 / denom_rel;
+            let inv_rel_2 = inv_rel * inv_rel;
+            ll_tie_corr += (-prod).ln_1p();
+            c0_sum += inv_rel;
+            c1_sum += phi * inv_rel;
+            a0_sum += inv_rel_2;
+            a1_sum += phi * inv_rel_2;
+            a2_sum += phi * phi * inv_rel_2;
+        }
+        ll.add(-w_bar * ((d_count as f64) * s0_tilde.ln() + ll_tie_corr));
+        Some((
+            w_bar * inv_s0 * c0_sum,
+            w_bar * inv_s0 * c1_sum,
+            w_bar * inv_s0_2 * a0_sum,
+            w_bar * inv_s0_2 * a1_sum,
+            w_bar * inv_s0_2 * a2_sum,
+        ))
+    } else {
+        let mut c0_sum = 0.0;
+        let mut c1_sum = 0.0;
+        let mut a0_sum = 0.0;
+        let mut a1_sum = 0.0;
+        let mut a2_sum = 0.0;
+        for l in 0..d_count {
+            let phi = (l as f64) * inv_d;
+            let a0_l = s0_tilde - phi * d0;
+            if !a0_l.is_finite() || a0_l <= 0.0 {
+                return None;
+            }
+            ll.add(-w_bar * a0_l.ln());
+            let inv_a0 = 1.0 / a0_l;
+            let inv_a0_2 = inv_a0 * inv_a0;
+            c0_sum += inv_a0;
+            c1_sum += phi * inv_a0;
+            a0_sum += inv_a0_2;
+            a1_sum += phi * inv_a0_2;
+            a2_sum += phi * phi * inv_a0_2;
+        }
+        Some((
+            w_bar * c0_sum,
+            w_bar * c1_sum,
+            w_bar * a0_sum,
+            w_bar * a1_sum,
+            w_bar * a2_sum,
+        ))
+    }
+}
+
+#[inline]
+fn fg_has_cancellation(pos_upper: &[f64], neg_upper: &[f64], p: usize) -> bool {
+    let mut diag_idx = 0usize;
+    for j in 0..p {
+        let pos_d = pos_upper[diag_idx];
+        let neg_d = neg_upper[diag_idx];
+        if pos_d > 0.0 && neg_d > 0.9999 * pos_d {
+            return true;
+        }
+        diag_idx += p - j;
+    }
+    false
+}
+
+#[inline]
+fn fg_push_neg_vec(
+    vec_src: &[f64],
+    weight: f64,
+    p: usize,
+    neg_vecs: &mut [f64],
+    neg_ws: &mut [f64],
+    count: &mut usize,
+    neg_s2: &mut [f64],
+) {
+    if weight <= 0.0 {
+        return;
+    }
+    let off = *count * p;
+    neg_vecs[off..off + p].copy_from_slice(vec_src);
+    neg_ws[*count] = weight;
+    *count += 1;
+    if *count == 64 {
+        accum_batch_s2_upper(&neg_vecs[..64 * p], &neg_ws[..64], p, neg_s2);
+        *count = 0;
+    }
+}
+
+/// Phase 2 (1-pass `O(N p)`): reads `x_sorted` once, computes `r_vals`, and populates compact
+/// `act_b0/act_b1` and `comp_b0/comp_b1` buckets with zero `s2`/`b2`/`comp_x_buf` traffic.
+#[allow(clippy::too_many_arguments)]
+fn fg_phase2_buckets(
     blocks: &[TimeBlock],
-    obs_base: usize,
-    pm_base: usize,
-    status_chunk: &[u8],
-    weights_chunk: Option<&[f64]>,
-    x_chunk: &[f64],
-    etas_chunk: &[f64],
-    r_chunk: &[f64],
+    chunk: FgChunk,
+    status_sorted: &[u8],
+    weights_sorted: Option<&[f64]>,
+    x_sorted: &[f64],
     max_eta: f64,
     p: usize,
     target_cause: u8,
     ties: TieHandling,
-    comp_s0_slice: &mut [f64],
-    comp_s1_slice: &mut [f64],
-    comp_s2_slice: &mut [f64],
-    wb: &mut FgWorkerScratch,
-) -> bool {
-    let tri_len = p * (p + 1) / 2;
+    cs: &mut FgChunkState,
+) {
+    let obs_base = chunk.obs_start;
+    let pm_base = chunk.pm_start;
+    let x_chunk = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
+    let st_chunk = &status_sorted[chunk.obs_start..chunk.obs_end];
+    let w_chunk = weights_sorted.map(|w| &w[chunk.obs_start..chunk.obs_end]);
 
-    // 1. Forward pass (ascending time): snapshot prior competing-event sums at each primary block.
-    let mut comp_s0 = NeumaierSum::new();
-    comp_s0.add(wb.init_comp_s0);
-    for j in 0..p {
-        let mut acc = NeumaierSum::new();
-        acc.add(wb.init_comp_s1[j]);
-        wb.comp_s1[j] = acc;
-    }
-    for k in 0..tri_len {
-        let mut acc = NeumaierSum::new();
-        acc.add(wb.init_comp_s2[k]);
-        wb.comp_s2[k] = acc;
-    }
-
-    for blk in blocks {
-        if let Some(pm_global) = blk.primary_idx {
-            let pm = pm_global - pm_base;
-            comp_s0_slice[pm] = comp_s0.total();
-            let s1_off = pm * p;
-            for j in 0..p {
-                comp_s1_slice[s1_off + j] = wb.comp_s1[j].total();
-            }
-            let s2_off = pm * tri_len;
-            for k in 0..tri_len {
-                comp_s2_slice[s2_off + k] = wb.comp_s2[k].total();
+    match w_chunk {
+        Some(ws) => {
+            for ((r_slot, &eta), &w) in cs.r_vals.iter_mut().zip(cs.etas.iter()).zip(ws.iter()) {
+                *r_slot = w * (eta - max_eta).exp();
             }
         }
+        None => {
+            for (r_slot, &eta) in cs.r_vals.iter_mut().zip(cs.etas.iter()) {
+                *r_slot = (eta - max_eta).exp();
+            }
+        }
+    }
 
-        if blk.inv_g_left > 0.0 {
-            let inv_g = blk.inv_g_left;
+    let Some(ref mut bcache) = cs.buckets else {
+        let tri_len = p * (p + 1) / 2;
+        let mut comp_s0 = NeumaierSum::new();
+        cs.comp_s1.fill(NeumaierSum::new());
+        cs.comp_s2.fill(NeumaierSum::new());
+        let mut act_s0 = NeumaierSum::new();
+        cs.act_s1.fill(NeumaierSum::new());
+        cs.act_s2.fill(NeumaierSum::new());
+        let mut comp_r = Vec::with_capacity(64);
+        let mut comp_x = Vec::with_capacity(64 * p);
+
+        for blk in &blocks[chunk.b_start..chunk.b_end] {
             let b_start = blk.start - obs_base;
             let b_end = blk.end - obs_base;
+            let inv_g = blk.inv_g_left;
             let mut cur = b_start;
             while cur < b_end {
                 let batch_end = (cur + 64).min(b_end);
-                let mut c0 = 0.0;
-                let mut any_comp = false;
-                for pos in cur..batch_end {
-                    let st = status_chunk[pos];
-                    if st != 0 && st != target_cause {
-                        if !any_comp {
-                            wb.c1.fill(0.0);
-                            wb.c2.fill(0.0);
-                            any_comp = true;
-                        }
-                        let r_tilde = r_chunk[pos] * inv_g;
-                        let row = &x_chunk[pos * p..(pos + 1) * p];
-                        c0 += r_tilde;
-                        axpy_unrolled4(&mut wb.c1, r_tilde, row);
-                        add_outer_upper_unrolled4(&mut wb.c2, r_tilde, row);
-                    }
+                let mut a0 = 0.0;
+                cs.a1.fill(0.0);
+                cs.a2.fill(0.0);
+                accum_batch_s0_s1_s2_upper(
+                    &x_chunk[cur * p..batch_end * p],
+                    &cs.r_vals[cur..batch_end],
+                    p,
+                    &mut a0,
+                    &mut cs.a1,
+                    &mut cs.a2,
+                );
+                act_s0.add(a0);
+                for j in 0..p {
+                    cs.act_s1[j].add(cs.a1[j]);
                 }
-                if any_comp {
-                    comp_s0.add(c0);
-                    for j in 0..p {
-                        wb.comp_s1[j].add(wb.c1[j]);
+                for k in 0..tri_len {
+                    cs.act_s2[k].add(cs.a2[k]);
+                }
+
+                if inv_g > 0.0 {
+                    comp_r.clear();
+                    comp_x.clear();
+                    for pos in cur..batch_end {
+                        let st = st_chunk[pos];
+                        if st != 0 && st != target_cause {
+                            comp_r.push(cs.r_vals[pos] * inv_g);
+                            comp_x.extend_from_slice(&x_chunk[pos * p..(pos + 1) * p]);
+                        }
                     }
-                    for k in 0..tri_len {
-                        wb.comp_s2[k].add(wb.c2[k]);
+                    if !comp_r.is_empty() {
+                        let mut c0 = 0.0;
+                        cs.c1.fill(0.0);
+                        cs.c2.fill(0.0);
+                        accum_batch_s0_s1_s2_upper(
+                            &comp_x, &comp_r, p, &mut c0, &mut cs.c1, &mut cs.c2,
+                        );
+                        comp_s0.add(c0);
+                        for j in 0..p {
+                            cs.comp_s1[j].add(cs.c1[j]);
+                        }
+                        for k in 0..tri_len {
+                            cs.comp_s2[k].add(cs.c2[k]);
+                        }
                     }
                 }
                 cur = batch_end;
             }
         }
+        cs.chunk_comp_s0 = comp_s0.total();
+        cs.chunk_act_s0 = act_s0.total();
+        for j in 0..p {
+            cs.chunk_comp_s1[j] = cs.comp_s1[j].total();
+            cs.chunk_act_s1[j] = cs.act_s1[j].total();
+        }
+        for k in 0..tri_len {
+            cs.chunk_comp_s2[k] = cs.comp_s2[k].total();
+            cs.chunk_act_s2[k] = cs.act_s2[k].total();
+        }
+        cs.spill_comp0 = 0.0;
+        cs.spill_comp1.fill(0.0);
+        cs.spill_comp2.fill(0.0);
+        return;
+    };
+
+    let pm_count = bcache.pm_count;
+    bcache.act_b0.fill(0.0);
+    bcache.act_b1.fill(0.0);
+    bcache.comp_b0.fill(0.0);
+    bcache.comp_b1.fill(0.0);
+    bcache.spill_comp0 = 0.0;
+    bcache.spill_comp1.fill(0.0);
+    bcache.spill_act0 = 0.0;
+    bcache.spill_act1.fill(0.0);
+
+    let mut tie_cursor = 0usize;
+
+    for blk in &blocks[chunk.b_start..chunk.b_end] {
+        let b_start = blk.start - obs_base;
+        let b_end = blk.end - obs_base;
+
+        if blk.act_bucket != usize::MAX {
+            if blk.act_bucket < pm_base {
+                // Leading non-primary block before this chunk's first primary event:
+                // exclude from this chunk's buckets, contribute to earlier chunks via chunk_act_s*.
+                accum_batch_s0_s1(
+                    &x_chunk[b_start * p..b_end * p],
+                    &cs.r_vals[b_start..b_end],
+                    p,
+                    &mut bcache.spill_act0,
+                    bcache.spill_act1.as_mut_slice(),
+                );
+            } else {
+                let local_pm = blk.act_bucket - pm_base;
+                let b1_slice = &mut bcache.act_b1[local_pm * p..(local_pm + 1) * p];
+                accum_batch_s0_s1(
+                    &x_chunk[b_start * p..b_end * p],
+                    &cs.r_vals[b_start..b_end],
+                    p,
+                    &mut bcache.act_b0[local_pm],
+                    b1_slice,
+                );
+            }
+        }
+
+        if blk.inv_g_left > 0.0 && blk.comp_bucket != usize::MAX && blk.comp_bucket >= pm_base {
+            let inv_g = blk.inv_g_left;
+            let local_c = blk.comp_bucket - pm_base;
+            let is_spill = local_c >= pm_count;
+            let (cb0, cb1) = if is_spill {
+                (&mut bcache.spill_comp0, bcache.spill_comp1.as_mut_slice())
+            } else {
+                (
+                    &mut bcache.comp_b0[local_c],
+                    &mut bcache.comp_b1[local_c * p..(local_c + 1) * p],
+                )
+            };
+            for pos in b_start..b_end {
+                let st = st_chunk[pos];
+                if st != 0 && st != target_cause {
+                    let rt = cs.r_vals[pos] * inv_g;
+                    *cb0 += rt;
+                    axpy_unrolled4(cb1, rt, &x_chunk[pos * p..(pos + 1) * p]);
+                }
+            }
+        }
+
+        if let Some(pm_global) = blk.primary_idx {
+            let pm = pm_global - pm_base;
+            bcache.g_pm[pm] = blk.g_left;
+            let mut d_count = 0usize;
+            let mut w_ev = 0.0;
+            let mut sum_w_eta = 0.0;
+
+            for pos in b_start..b_end {
+                if st_chunk[pos] == target_cause {
+                    let w = w_chunk.map_or(1.0, |ws| ws[pos]);
+                    d_count += 1;
+                    w_ev += w;
+                    sum_w_eta += w * (cs.etas[pos] - max_eta);
+                }
+            }
+            bcache.ev_w[pm] = w_ev;
+            bcache.ev_eta[pm] = sum_w_eta;
+            bcache.ev_d_count[pm] = d_count;
+
+            if ties == TieHandling::Efron && d_count > 1 {
+                let mut d0 = 0.0;
+                let d1_dst = &mut bcache.ev_d1[tie_cursor * p..(tie_cursor + 1) * p];
+                d1_dst.fill(0.0);
+                for pos in b_start..b_end {
+                    if st_chunk[pos] == target_cause {
+                        let r = cs.r_vals[pos];
+                        d0 += r;
+                        axpy_unrolled4(d1_dst, r, &x_chunk[pos * p..(pos + 1) * p]);
+                    }
+                }
+                bcache.ev_d0[tie_cursor] = d0;
+                bcache.ev_tie_idx[pm] = tie_cursor;
+                tie_cursor += 1;
+            } else if ties == TieHandling::Efron {
+                bcache.ev_tie_idx[pm] = usize::MAX;
+            }
+        }
     }
 
-    // 2. Backward pass (descending time): accumulate active risk set T_j >= t_m and combine.
+    let mut comp_s0 = NeumaierSum::new();
     let mut act_s0 = NeumaierSum::new();
-    act_s0.add(wb.init_act_s0);
+    act_s0.add(bcache.spill_act0);
+    cs.comp_s1.fill(NeumaierSum::new());
+    cs.act_s1.fill(NeumaierSum::new());
+    for j in 0..p {
+        cs.act_s1[j].add(bcache.spill_act1[j]);
+    }
+    for pm in 0..pm_count {
+        comp_s0.add(bcache.comp_b0[pm]);
+        act_s0.add(bcache.act_b0[pm]);
+        let off1 = pm * p;
+        for j in 0..p {
+            cs.comp_s1[j].add(bcache.comp_b1[off1 + j]);
+            cs.act_s1[j].add(bcache.act_b1[off1 + j]);
+        }
+    }
+
+    cs.chunk_comp_s0 = comp_s0.total();
+    cs.chunk_act_s0 = act_s0.total();
+    for j in 0..p {
+        cs.chunk_comp_s1[j] = cs.comp_s1[j].total();
+        cs.chunk_act_s1[j] = cs.act_s1[j].total();
+    }
+    cs.spill_comp0 = bcache.spill_comp0;
+    cs.spill_comp1.copy_from_slice(&bcache.spill_comp1);
+}
+
+/// Phase 2.5 (L2-resident, zero `x_sorted` reads): converts `comp_b0/1` and `act_b0/1` buckets
+/// into prefix/suffix sums, computes exact `ll`, Abel scalars `(c0, c1)`, chunk hazard totals
+/// `(h_act_tot, h_comp_tot)`, and the negative PSD matrix `neg_omega_out`.
+fn fg_phase2b_abel_scalars(
+    p: usize,
+    ties: TieHandling,
+    cs: &mut FgChunkState,
+) -> Option<(f64, f64)> {
+    let tri_len = p * (p + 1) / 2;
+    let bcache = cs.buckets.as_mut()?;
+    let pm_count = bcache.pm_count;
+
+    let mut comp_s0 = NeumaierSum::new();
+    comp_s0.add(cs.init_comp_s0);
     for j in 0..p {
         let mut acc = NeumaierSum::new();
-        acc.add(wb.init_act_s1[j]);
-        wb.act_s1[j] = acc;
+        acc.add(cs.init_comp_s1[j]);
+        cs.comp_s1[j] = acc;
     }
-    for k in 0..tri_len {
+    for pm in 0..pm_count {
+        comp_s0.add(bcache.comp_b0[pm]);
+        bcache.comp_b0[pm] = comp_s0.total();
+        let off1 = pm * p;
+        for j in 0..p {
+            cs.comp_s1[j].add(bcache.comp_b1[off1 + j]);
+            bcache.comp_b1[off1 + j] = cs.comp_s1[j].total();
+        }
+    }
+
+    let mut act_s0 = NeumaierSum::new();
+    act_s0.add(cs.init_act_s0);
+    for j in 0..p {
         let mut acc = NeumaierSum::new();
-        acc.add(wb.init_act_s2[k]);
-        wb.act_s2[k] = acc;
+        acc.add(cs.init_act_s1[j]);
+        cs.act_s1[j] = acc;
     }
 
     let mut ll = NeumaierSum::new();
-    wb.score_acc.fill(NeumaierSum::new());
-    wb.omega_acc.fill(NeumaierSum::new());
+    let mut h_act_tot = NeumaierSum::new();
+    let mut h_comp_tot = NeumaierSum::new();
+    let mut neg_cnt = 0usize;
+    cs.neg_s2.fill(0.0);
 
-    for blk in blocks.iter().rev() {
-        let b_start = blk.start - obs_base;
-        let b_end = blk.end - obs_base;
-        let has_primary = blk.primary_idx.is_some();
-
-        let mut d_count = 0usize;
-        let mut w_ev = 0.0;
-        let mut sum_w_eta_shifted = 0.0;
-        let mut d0 = 0.0;
-        if has_primary {
-            wb.d1.fill(0.0);
-            wb.d2.fill(0.0);
-            wb.sum_w_x.fill(0.0);
+    for pm in (0..pm_count).rev() {
+        act_s0.add(bcache.act_b0[pm]);
+        let off1 = pm * p;
+        for j in 0..p {
+            cs.act_s1[j].add(bcache.act_b1[off1 + j]);
         }
 
+        let g_m = bcache.g_pm[pm];
+        let s0_tilde = act_s0.total() + g_m * bcache.comp_b0[pm];
+        for j in 0..p {
+            cs.s1_t[j] = cs.act_s1[j].total() + g_m * bcache.comp_b1[off1 + j];
+        }
+
+        let d_count = bcache.ev_d_count[pm];
+        let is_efron_tie = ties == TieHandling::Efron && d_count > 1;
+        let (d0, d1_opt) = if is_efron_tie {
+            let tidx = bcache.ev_tie_idx[pm];
+            if tidx != usize::MAX {
+                (
+                    bcache.ev_d0[tidx],
+                    Some(&bcache.ev_d1[tidx * p..(tidx + 1) * p]),
+                )
+            } else {
+                (0.0, None)
+            }
+        } else {
+            (0.0, None)
+        };
+
+        let (c0, c1, a0, a1, a2) = eval_fg_abel_scalars(
+            ties,
+            d_count,
+            bcache.ev_w[pm],
+            bcache.ev_eta[pm],
+            s0_tilde,
+            d0,
+            &mut ll,
+        )?;
+        bcache.ev_w[pm] = c0;
+        bcache.ev_eta[pm] = c1;
+        h_act_tot.add(c0);
+        h_comp_tot.add(g_m * c0);
+
+        if let Some(d1_slice) = d1_opt {
+            let alpha = a1 / a0;
+            for j in 0..p {
+                cs.delta_x[j] = cs.s1_t[j] - alpha * d1_slice[j];
+            }
+            fg_push_neg_vec(
+                &cs.delta_x,
+                a0,
+                p,
+                &mut cs.neg_vecs,
+                &mut cs.neg_ws,
+                &mut neg_cnt,
+                &mut cs.neg_s2,
+            );
+            let w2 = (a2 - a1 * alpha).max(0.0);
+            fg_push_neg_vec(
+                d1_slice,
+                w2,
+                p,
+                &mut cs.neg_vecs,
+                &mut cs.neg_ws,
+                &mut neg_cnt,
+                &mut cs.neg_s2,
+            );
+        } else {
+            fg_push_neg_vec(
+                &cs.s1_t,
+                a0,
+                p,
+                &mut cs.neg_vecs,
+                &mut cs.neg_ws,
+                &mut neg_cnt,
+                &mut cs.neg_s2,
+            );
+        }
+    }
+    if neg_cnt > 0 {
+        accum_batch_s2_upper(
+            &cs.neg_vecs[..neg_cnt * p],
+            &cs.neg_ws[..neg_cnt],
+            p,
+            &mut cs.neg_s2,
+        );
+    }
+
+    let ll_val = ll.total();
+    if !ll_val.is_finite() {
+        return None;
+    }
+    cs.ll_out = ll_val;
+    for k in 0..tri_len {
+        if !cs.neg_s2[k].is_finite() {
+            return None;
+        }
+        cs.neg_omega_out[k] = cs.neg_s2[k];
+    }
+    Some((h_act_tot.total(), h_comp_tot.total()))
+}
+
+/// Phase 3 (contiguous 4-row-tiled Gram pass): builds exact scalar effective weights `w_tilde`
+/// and computes `pos_s1`, `pos_omega_out` with zero block breaks and zero memcpys.
+#[allow(clippy::too_many_arguments)]
+fn fg_phase3_abel_pos(
+    blocks: &[TimeBlock],
+    chunk: FgChunk,
+    status_sorted: &[u8],
+    x_sorted: &[f64],
+    p: usize,
+    target_cause: u8,
+    init_h_act: f64,
+    init_h_comp: f64,
+    cs: &mut FgChunkState,
+) -> bool {
+    let tri_len = p * (p + 1) / 2;
+    let obs_base = chunk.obs_start;
+    let pm_base = chunk.pm_start;
+    let x_chunk = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
+    let st_chunk = &status_sorted[chunk.obs_start..chunk.obs_end];
+    let Some(ref mut bcache) = cs.buckets else {
+        return false;
+    };
+    let pm_count = bcache.pm_count;
+
+    let mut pref_acc = NeumaierSum::new();
+    pref_acc.add(init_h_act);
+    bcache.pref_h_act[0] = pref_acc.total();
+    for pm in 0..pm_count {
+        pref_acc.add(bcache.ev_w[pm]);
+        bcache.pref_h_act[pm + 1] = pref_acc.total();
+    }
+
+    let mut suff_acc = NeumaierSum::new();
+    suff_acc.add(init_h_comp);
+    bcache.suff_h_comp[pm_count] = suff_acc.total();
+    for pm in (0..pm_count).rev() {
+        suff_acc.add(bcache.g_pm[pm] * bcache.ev_w[pm]);
+        bcache.suff_h_comp[pm] = suff_acc.total();
+    }
+
+    let mut cur_local_pm = 0usize;
+    for blk in &blocks[chunk.b_start..chunk.b_end] {
+        let b_start = blk.start - obs_base;
+        let b_end = blk.end - obs_base;
+        let inv_g = blk.inv_g_left;
+
+        if let Some(pm_global) = blk.primary_idx {
+            let pm = pm_global - pm_base;
+            let h_act_le = bcache.pref_h_act[pm + 1];
+            let h_prim = bcache.pref_h_act[pm] + (bcache.ev_w[pm] - bcache.ev_eta[pm]);
+            let h_comp = h_act_le + inv_g * bcache.suff_h_comp[pm + 1];
+            for pos in b_start..b_end {
+                let st = st_chunk[pos];
+                let h = if st == target_cause {
+                    h_prim
+                } else if st == 0 {
+                    h_act_le
+                } else {
+                    h_comp
+                };
+                cs.w_tilde[pos] = cs.r_vals[pos] * h;
+            }
+            cur_local_pm = pm + 1;
+        } else {
+            let h_act_le = bcache.pref_h_act[cur_local_pm];
+            let h_comp = h_act_le + inv_g * bcache.suff_h_comp[cur_local_pm];
+            for pos in b_start..b_end {
+                let st = st_chunk[pos];
+                let h = if st == 0 { h_act_le } else { h_comp };
+                cs.w_tilde[pos] = cs.r_vals[pos] * h;
+            }
+        }
+    }
+
+    let count = chunk.obs_end - chunk.obs_start;
+    cs.score_acc.fill(NeumaierSum::new());
+    cs.omega_acc.fill(NeumaierSum::new());
+    let mut cur = 0usize;
+    while cur < count {
+        let end = (cur + 256).min(count);
+        cs.pos_s1.fill(0.0);
+        cs.pos_s2.fill(0.0);
+        accum_batch_s1_s2_upper_tiled(
+            &x_chunk[cur * p..end * p],
+            &cs.w_tilde[cur..end],
+            p,
+            &mut cs.pos_s1,
+            &mut cs.pos_s2,
+        );
+        for j in 0..p {
+            cs.score_acc[j].add(cs.pos_s1[j]);
+        }
+        for k in 0..tri_len {
+            cs.omega_acc[k].add(cs.pos_s2[k]);
+        }
+        cur = end;
+    }
+
+    for j in 0..p {
+        let v = cs.score_acc[j].total();
+        if !v.is_finite() {
+            return false;
+        }
+        cs.score_out[j] = v;
+    }
+    for k in 0..tri_len {
+        let v = cs.omega_acc[k].total();
+        if !v.is_finite() {
+            return false;
+        }
+        cs.pos_omega_out[k] = v;
+        cs.omega_out[k] = v - cs.neg_omega_out[k];
+    }
+    true
+}
+
+/// Memory-bounded fallback evaluation when `m_primary * (1 + p + tri_len) * 16 > MAX_FG_BUCKET_BYTES`.
+#[allow(clippy::too_many_arguments)]
+fn eval_fg_chunk_fallback(
+    blocks: &[TimeBlock],
+    chunk: FgChunk,
+    status_sorted: &[u8],
+    weights_sorted: Option<&[f64]>,
+    x_sorted: &[f64],
+    max_eta: f64,
+    p: usize,
+    target_cause: u8,
+    ties: TieHandling,
+    cs: &mut FgChunkState,
+) -> bool {
+    let tri_len = p * (p + 1) / 2;
+    let obs_base = chunk.obs_start;
+    let pm_base = chunk.pm_start;
+    let x_chunk = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
+    let st_chunk = &status_sorted[chunk.obs_start..chunk.obs_end];
+    let w_chunk = weights_sorted.map(|w| &w[chunk.obs_start..chunk.obs_end]);
+    let mut comp_r = Vec::with_capacity(64);
+    let mut comp_x = Vec::with_capacity(64 * p);
+
+    let mut comp_s0 = NeumaierSum::new();
+    comp_s0.add(cs.init_comp_s0);
+    for j in 0..p {
+        let mut acc = NeumaierSum::new();
+        acc.add(cs.init_comp_s1[j]);
+        cs.comp_s1[j] = acc;
+    }
+    for k in 0..tri_len {
+        let mut acc = NeumaierSum::new();
+        acc.add(cs.init_comp_s2[k]);
+        cs.comp_s2[k] = acc;
+    }
+
+    for blk in &blocks[chunk.b_start..chunk.b_end] {
+        if let Some(pm_global) = blk.primary_idx {
+            let pm = pm_global - pm_base;
+            cs.comp_s0_fb[pm] = comp_s0.total();
+            let s1_off = pm * p;
+            for j in 0..p {
+                cs.comp_s1_fb[s1_off + j] = cs.comp_s1[j].total();
+            }
+            let s2_off = pm * tri_len;
+            for k in 0..tri_len {
+                cs.comp_s2_fb[s2_off + k] = cs.comp_s2[k].total();
+            }
+        }
+        if blk.inv_g_left > 0.0 {
+            let inv_g = blk.inv_g_left;
+            let b_start = blk.start - obs_base;
+            let b_end = blk.end - obs_base;
+            comp_r.clear();
+            comp_x.clear();
+            for pos in b_start..b_end {
+                let st = st_chunk[pos];
+                if st != 0 && st != target_cause {
+                    comp_r.push(cs.r_vals[pos] * inv_g);
+                    comp_x.extend_from_slice(&x_chunk[pos * p..(pos + 1) * p]);
+                    if comp_r.len() == 64 {
+                        let mut c0 = 0.0;
+                        cs.c1.fill(0.0);
+                        cs.c2.fill(0.0);
+                        accum_batch_s0_s1_s2_upper(
+                            &comp_x, &comp_r, p, &mut c0, &mut cs.c1, &mut cs.c2,
+                        );
+                        comp_s0.add(c0);
+                        for j in 0..p {
+                            cs.comp_s1[j].add(cs.c1[j]);
+                        }
+                        for k in 0..tri_len {
+                            cs.comp_s2[k].add(cs.c2[k]);
+                        }
+                        comp_r.clear();
+                        comp_x.clear();
+                    }
+                }
+            }
+            if !comp_r.is_empty() {
+                let mut c0 = 0.0;
+                cs.c1.fill(0.0);
+                cs.c2.fill(0.0);
+                accum_batch_s0_s1_s2_upper(&comp_x, &comp_r, p, &mut c0, &mut cs.c1, &mut cs.c2);
+                comp_s0.add(c0);
+                for j in 0..p {
+                    cs.comp_s1[j].add(cs.c1[j]);
+                }
+                for k in 0..tri_len {
+                    cs.comp_s2[k].add(cs.c2[k]);
+                }
+            }
+        }
+    }
+
+    let mut act_s0 = NeumaierSum::new();
+    act_s0.add(cs.init_act_s0);
+    for j in 0..p {
+        let mut acc = NeumaierSum::new();
+        acc.add(cs.init_act_s1[j]);
+        cs.act_s1[j] = acc;
+    }
+    for k in 0..tri_len {
+        let mut acc = NeumaierSum::new();
+        acc.add(cs.init_act_s2[k]);
+        cs.act_s2[k] = acc;
+    }
+
+    let mut ll = NeumaierSum::new();
+    cs.score_acc.fill(NeumaierSum::new());
+    cs.omega_acc.fill(NeumaierSum::new());
+
+    for blk in blocks[chunk.b_start..chunk.b_end].iter().rev() {
+        let b_start = blk.start - obs_base;
+        let b_end = blk.end - obs_base;
         let mut cur = b_start;
         while cur < b_end {
             let batch_end = (cur + 64).min(b_end);
             let mut a0 = 0.0;
-            wb.a1.fill(0.0);
-            wb.a2.fill(0.0);
-            for pos in cur..batch_end {
-                let r = r_chunk[pos];
-                let row = &x_chunk[pos * p..(pos + 1) * p];
-                a0 += r;
-                axpy_unrolled4(&mut wb.a1, r, row);
-                add_outer_upper_unrolled4(&mut wb.a2, r, row);
-
-                if has_primary && status_chunk[pos] == target_cause {
-                    let w = weights_chunk.map_or(1.0, |ws| ws[pos]);
-                    d_count += 1;
-                    w_ev += w;
-                    sum_w_eta_shifted += w * (etas_chunk[pos] - max_eta);
-                    d0 += r;
-                    axpy_unrolled4(&mut wb.sum_w_x, w, row);
-                    axpy_unrolled4(&mut wb.d1, r, row);
-                    add_outer_upper_unrolled4(&mut wb.d2, r, row);
-                }
-            }
+            cs.a1.fill(0.0);
+            cs.a2.fill(0.0);
+            accum_batch_s0_s1_s2_upper(
+                &x_chunk[cur * p..batch_end * p],
+                &cs.r_vals[cur..batch_end],
+                p,
+                &mut a0,
+                &mut cs.a1,
+                &mut cs.a2,
+            );
             act_s0.add(a0);
             for j in 0..p {
-                wb.act_s1[j].add(wb.a1[j]);
+                cs.act_s1[j].add(cs.a1[j]);
             }
             for k in 0..tri_len {
-                wb.act_s2[k].add(wb.a2[k]);
+                cs.act_s2[k].add(cs.a2[k]);
             }
             cur = batch_end;
         }
 
         if let Some(pm_global) = blk.primary_idx {
             let pm = pm_global - pm_base;
-            let g_m = blk.g_left;
-            let s0_tilde = act_s0.total() + g_m * comp_s0_slice[pm];
-            if !s0_tilde.is_finite() || s0_tilde <= 0.0 {
-                return false;
+            let mut d_count = 0usize;
+            let mut w_ev = 0.0;
+            let mut sum_w_eta = 0.0;
+            let mut d0 = 0.0;
+            cs.sum_w_x.fill(0.0);
+            cs.d1.fill(0.0);
+            cs.d2.fill(0.0);
+            comp_r.clear();
+            comp_x.clear();
+            for pos in b_start..b_end {
+                if st_chunk[pos] == target_cause {
+                    let w = w_chunk.map_or(1.0, |ws| ws[pos]);
+                    d_count += 1;
+                    w_ev += w;
+                    sum_w_eta += w * (cs.etas[pos] - max_eta);
+                    axpy_unrolled4(&mut cs.sum_w_x, w, &x_chunk[pos * p..(pos + 1) * p]);
+                    if ties == TieHandling::Efron {
+                        comp_r.push(cs.r_vals[pos]);
+                        comp_x.extend_from_slice(&x_chunk[pos * p..(pos + 1) * p]);
+                        if comp_r.len() == 64 {
+                            accum_batch_s0_s1_s2_upper(
+                                &comp_x, &comp_r, p, &mut d0, &mut cs.d1, &mut cs.d2,
+                            );
+                            comp_r.clear();
+                            comp_x.clear();
+                        }
+                    }
+                }
             }
+            if ties == TieHandling::Efron && !comp_r.is_empty() {
+                accum_batch_s0_s1_s2_upper(&comp_x, &comp_r, p, &mut d0, &mut cs.d1, &mut cs.d2);
+            }
+            let g_m = blk.g_left;
+            let s0_tilde = act_s0.total() + g_m * cs.comp_s0_fb[pm];
             let s1_off = pm * p;
             let s2_off = pm * tri_len;
+            for j in 0..p {
+                cs.s1_t[j] = cs.act_s1[j].total() + g_m * cs.comp_s1_fb[s1_off + j];
+            }
+            for k in 0..tri_len {
+                cs.s2_t[k] = cs.act_s2[k].total() + g_m * cs.comp_s2_fb[s2_off + k];
+            }
 
-            if ties == TieHandling::Breslow || d_count == 1 {
-                ll.add(sum_w_eta_shifted - w_ev * s0_tilde.ln());
-                let inv_s0 = 1.0 / s0_tilde;
-                for j in 0..p {
-                    let s1_val = wb.act_s1[j].total() + g_m * comp_s1_slice[s1_off + j];
-                    wb.xbar[j] = s1_val * inv_s0;
-                    wb.score_acc[j].add(wb.sum_w_x[j] - w_ev * wb.xbar[j]);
-                }
-                let mut t_idx = 0usize;
-                for j in 0..p {
-                    let xbj = wb.xbar[j];
-                    for k in j..p {
-                        let s2_val = wb.act_s2[t_idx].total() + g_m * comp_s2_slice[s2_off + t_idx];
-                        wb.omega_acc[t_idx].add(w_ev * (s2_val * inv_s0 - xbj * wb.xbar[k]));
-                        t_idx += 1;
-                    }
-                }
-            } else {
-                let inv_d = 1.0 / (d_count as f64);
-                let w_bar = w_ev * inv_d;
-                ll.add(sum_w_eta_shifted);
-                for j in 0..p {
-                    wb.score_acc[j].add(wb.sum_w_x[j]);
-                    wb.s1_t[j] = wb.act_s1[j].total() + g_m * comp_s1_slice[s1_off + j];
-                }
-                for k in 0..tri_len {
-                    wb.s2_t[k] = wb.act_s2[k].total() + g_m * comp_s2_slice[s2_off + k];
-                }
-
-                let rho = d0 / s0_tilde;
-                if d_count >= 3 && rho <= 0.5 {
-                    let inv_s0 = 1.0 / s0_tilde;
-                    let mut a0_sum = 0.0;
-                    let mut a1_sum = 0.0;
-                    let mut a2_sum = 0.0;
-                    let mut ll_tie_corr = 0.0;
-                    let ln_s0 = s0_tilde.ln();
-                    for l in 0..d_count {
-                        let phi = (l as f64) * inv_d;
-                        let prod = phi * rho;
-                        let denom_rel = 1.0 - prod;
-                        if !denom_rel.is_finite() || denom_rel <= 0.0 {
-                            return false;
-                        }
-                        let inv_rel = 1.0 / denom_rel;
-                        let psi = phi * inv_rel;
-                        ll_tie_corr += (-prod).ln_1p();
-                        a0_sum += inv_rel;
-                        a1_sum += psi;
-                        a2_sum += psi * psi;
-                    }
-                    let d_f = d_count as f64;
-                    ll.add(-w_bar * (d_f * ln_s0 + ll_tie_corr));
-
-                    let c0 = a0_sum * inv_s0;
-                    let c1 = a1_sum * inv_s0;
-                    for j in 0..p {
-                        let xs_j = wb.s1_t[j] * inv_s0;
-                        let del_j = wb.d1[j] * inv_s0 - rho * xs_j;
-                        wb.xbar[j] = xs_j;
-                        wb.delta_x[j] = del_j;
-                        wb.score_acc[j].add(-w_bar * (d_f * xs_j - a1_sum * del_j));
-                    }
-                    let mut t_idx = 0usize;
-                    for j in 0..p {
-                        let xs_j = wb.xbar[j];
-                        let del_j = wb.delta_x[j];
-                        for k in j..p {
-                            let xs_k = wb.xbar[k];
-                            let del_k = wb.delta_x[k];
-                            let first = c0 * wb.s2_t[t_idx] - c1 * wb.d2[t_idx];
-                            let second = d_f * xs_j * xs_k - a1_sum * (xs_j * del_k + del_j * xs_k)
-                                + a2_sum * del_j * del_k;
-                            wb.omega_acc[t_idx].add(w_bar * (first - second));
-                            t_idx += 1;
-                        }
-                    }
-                } else {
-                    for l in 0..d_count {
-                        let phi = (l as f64) * inv_d;
-                        let a0 = s0_tilde - phi * d0;
-                        if !a0.is_finite() || a0 <= 0.0 {
-                            return false;
-                        }
-                        ll.add(-w_bar * a0.ln());
-                        let inv_a0 = 1.0 / a0;
-                        for j in 0..p {
-                            wb.xbar[j] = (wb.s1_t[j] - phi * wb.d1[j]) * inv_a0;
-                            wb.score_acc[j].add(-w_bar * wb.xbar[j]);
-                        }
-                        let mut t_idx = 0usize;
-                        for j in 0..p {
-                            let xbj = wb.xbar[j];
-                            for k in j..p {
-                                let a2_jk = wb.s2_t[t_idx] - phi * wb.d2[t_idx];
-                                wb.omega_acc[t_idx]
-                                    .add(w_bar * (a2_jk * inv_a0 - xbj * wb.xbar[k]));
-                                t_idx += 1;
-                            }
-                        }
-                    }
-                }
+            if !add_fg_primary_contribution(
+                ties,
+                d_count,
+                w_ev,
+                sum_w_eta,
+                &cs.sum_w_x,
+                s0_tilde,
+                &cs.s1_t,
+                &cs.s2_t,
+                d0,
+                &cs.d1,
+                &cs.d2,
+                p,
+                &mut cs.xbar,
+                &mut cs.delta_x,
+                &mut ll,
+                &mut cs.score_acc,
+                &mut cs.omega_acc,
+            ) {
+                return false;
             }
         }
     }
@@ -563,351 +1333,22 @@ fn eval_fg_chunk_full(
     if !ll_val.is_finite() {
         return false;
     }
-    wb.ll_out = ll_val;
+    cs.ll_out = ll_val;
     for j in 0..p {
-        let v = wb.score_acc[j].total();
+        let v = cs.score_acc[j].total();
         if !v.is_finite() {
             return false;
         }
-        wb.score_out[j] = v;
+        cs.score_out[j] = v;
     }
     for k in 0..tri_len {
-        let v = wb.omega_acc[k].total();
+        let v = cs.omega_acc[k].total();
         if !v.is_finite() {
             return false;
         }
-        wb.omega_out[k] = v;
+        cs.omega_out[k] = v;
     }
     true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_fg_full(
-    blocks: &[TimeBlock],
-    chunks: &[FgChunk],
-    status_sorted: &[u8],
-    weights_sorted: Option<&[f64]>,
-    x_sorted: &[f64],
-    p: usize,
-    beta: &[f64],
-    target_cause: u8,
-    ties: TieHandling,
-    ws: &mut FgWorkspace,
-) -> Option<(f64, Vec<f64>, Matrix)> {
-    let n = status_sorted.len();
-    let tri_len = p * (p + 1) / 2;
-    let n_chunks = chunks.len();
-
-    if n_chunks == 1 {
-        let mut max_eta = f64::NEG_INFINITY;
-        for i in 0..n {
-            let row = &x_sorted[i * p..(i + 1) * p];
-            let eta = dot_unrolled4(row, beta);
-            if !eta.is_finite() {
-                return None;
-            }
-            if eta > max_eta {
-                max_eta = eta;
-            }
-            ws.etas[i] = eta;
-        }
-        ws.max_eta = max_eta;
-
-        match weights_sorted {
-            Some(weights) => {
-                for ((r_slot, &eta), &w) in
-                    ws.r_vals.iter_mut().zip(ws.etas.iter()).zip(weights.iter())
-                {
-                    *r_slot = w * (eta - max_eta).exp();
-                }
-            }
-            None => {
-                for (r_slot, &eta) in ws.r_vals.iter_mut().zip(ws.etas.iter()) {
-                    *r_slot = (eta - max_eta).exp();
-                }
-            }
-        }
-
-        let wb = &mut ws.workers[0];
-        wb.init_comp_s0 = 0.0;
-        wb.init_comp_s1.fill(0.0);
-        wb.init_comp_s2.fill(0.0);
-        wb.init_act_s0 = 0.0;
-        wb.init_act_s1.fill(0.0);
-        wb.init_act_s2.fill(0.0);
-
-        if !eval_fg_chunk_full(
-            blocks,
-            0,
-            0,
-            status_sorted,
-            weights_sorted,
-            x_sorted,
-            &ws.etas,
-            &ws.r_vals,
-            max_eta,
-            p,
-            target_cause,
-            ties,
-            &mut ws.comp_s0,
-            &mut ws.comp_s1,
-            &mut ws.comp_s2,
-            wb,
-        ) {
-            return None;
-        }
-        let omega = Matrix::from_symmetric_upper(p, &wb.omega_out).ok()?;
-        return Some((wb.ll_out, wb.score_out.clone(), omega));
-    }
-
-    // Parallel Fine-Gray evaluation via 3-phase prefix/suffix scan across chunks.
-    // Phase 1: Parallel linear predictors + chunk max_eta.
-    std::thread::scope(|scope| {
-        let mut eta_rest = ws.etas.as_mut_slice();
-        for (chunk, wb) in chunks.iter().zip(ws.workers.iter_mut()) {
-            let count = chunk.obs_end - chunk.obs_start;
-            let (eta_slice, next_eta) = eta_rest.split_at_mut(count);
-            eta_rest = next_eta;
-            let x_slice = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
-            scope.spawn(move || {
-                let mut m_eta = f64::NEG_INFINITY;
-                let mut ok = true;
-                for (i, slot) in eta_slice.iter_mut().enumerate() {
-                    let row = &x_slice[i * p..(i + 1) * p];
-                    let eta = dot_unrolled4(row, beta);
-                    if !eta.is_finite() {
-                        ok = false;
-                        break;
-                    }
-                    if eta > m_eta {
-                        m_eta = eta;
-                    }
-                    *slot = eta;
-                }
-                wb.max_eta = m_eta;
-                wb.ok = ok;
-            });
-        }
-    });
-
-    let mut max_eta = f64::NEG_INFINITY;
-    for wb in &ws.workers[..n_chunks] {
-        if !wb.ok {
-            return None;
-        }
-        if wb.max_eta > max_eta {
-            max_eta = wb.max_eta;
-        }
-    }
-    ws.max_eta = max_eta;
-
-    // Phase 2: Parallel exp() + chunk totals for both active (backward) and competing (forward).
-    std::thread::scope(|scope| {
-        let mut r_rest = ws.r_vals.as_mut_slice();
-        let mut eta_rest = ws.etas.as_slice();
-        for (chunk, wb) in chunks.iter().zip(ws.workers.iter_mut()) {
-            let count = chunk.obs_end - chunk.obs_start;
-            let (r_slice, next_r) = r_rest.split_at_mut(count);
-            let (eta_slice, next_eta) = eta_rest.split_at(count);
-            r_rest = next_r;
-            eta_rest = next_eta;
-            let blk_slice = &blocks[chunk.b_start..chunk.b_end];
-            let obs_base = chunk.obs_start;
-            let st_slice = &status_sorted[chunk.obs_start..chunk.obs_end];
-            let w_slice = weights_sorted.map(|w| &w[chunk.obs_start..chunk.obs_end]);
-            let x_slice = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
-
-            scope.spawn(move || {
-                let mut comp_s0 = NeumaierSum::new();
-                wb.comp_s1.fill(NeumaierSum::new());
-                wb.comp_s2.fill(NeumaierSum::new());
-                let mut act_s0 = NeumaierSum::new();
-                wb.act_s1.fill(NeumaierSum::new());
-                wb.act_s2.fill(NeumaierSum::new());
-
-                for blk in blk_slice {
-                    let b_start = blk.start - obs_base;
-                    let b_end = blk.end - obs_base;
-                    let inv_g = blk.inv_g_left;
-                    let mut cur = b_start;
-                    while cur < b_end {
-                        let batch_end = (cur + 64).min(b_end);
-                        let mut a0 = 0.0;
-                        wb.a1.fill(0.0);
-                        wb.a2.fill(0.0);
-                        let mut c0 = 0.0;
-                        let mut any_comp = false;
-                        for pos in cur..batch_end {
-                            let w = w_slice.map_or(1.0, |ws| ws[pos]);
-                            let r = w * (eta_slice[pos] - max_eta).exp();
-                            r_slice[pos] = r;
-                            let row = &x_slice[pos * p..(pos + 1) * p];
-                            a0 += r;
-                            axpy_unrolled4(&mut wb.a1, r, row);
-                            add_outer_upper_unrolled4(&mut wb.a2, r, row);
-
-                            if inv_g > 0.0 {
-                                let st = st_slice[pos];
-                                if st != 0 && st != target_cause {
-                                    if !any_comp {
-                                        wb.c1.fill(0.0);
-                                        wb.c2.fill(0.0);
-                                        any_comp = true;
-                                    }
-                                    let r_tilde = r * inv_g;
-                                    c0 += r_tilde;
-                                    axpy_unrolled4(&mut wb.c1, r_tilde, row);
-                                    add_outer_upper_unrolled4(&mut wb.c2, r_tilde, row);
-                                }
-                            }
-                        }
-                        act_s0.add(a0);
-                        for j in 0..p {
-                            wb.act_s1[j].add(wb.a1[j]);
-                        }
-                        for k in 0..tri_len {
-                            wb.act_s2[k].add(wb.a2[k]);
-                        }
-                        if any_comp {
-                            comp_s0.add(c0);
-                            for j in 0..p {
-                                wb.comp_s1[j].add(wb.c1[j]);
-                            }
-                            for k in 0..tri_len {
-                                wb.comp_s2[k].add(wb.c2[k]);
-                            }
-                        }
-                        cur = batch_end;
-                    }
-                }
-
-                wb.chunk_comp_s0 = comp_s0.total();
-                for j in 0..p {
-                    wb.chunk_comp_s1[j] = wb.comp_s1[j].total();
-                }
-                for k in 0..tri_len {
-                    wb.chunk_comp_s2[k] = wb.comp_s2[k].total();
-                }
-                wb.chunk_act_s0 = act_s0.total();
-                for j in 0..p {
-                    wb.chunk_act_s1[j] = wb.act_s1[j].total();
-                }
-                for k in 0..tri_len {
-                    wb.chunk_act_s2[k] = wb.act_s2[k].total();
-                }
-            });
-        }
-    });
-
-    // Forward prefix scan for competing totals, backward suffix scan for active totals (zero allocs).
-    let mut pref_c0 = NeumaierSum::new();
-    ws.pref_c1.fill(NeumaierSum::new());
-    ws.pref_c2.fill(NeumaierSum::new());
-    for wb in &mut ws.workers[..n_chunks] {
-        wb.init_comp_s0 = pref_c0.total();
-        for j in 0..p {
-            wb.init_comp_s1[j] = ws.pref_c1[j].total();
-            ws.pref_c1[j].add(wb.chunk_comp_s1[j]);
-        }
-        for k in 0..tri_len {
-            wb.init_comp_s2[k] = ws.pref_c2[k].total();
-            ws.pref_c2[k].add(wb.chunk_comp_s2[k]);
-        }
-        pref_c0.add(wb.chunk_comp_s0);
-    }
-
-    let mut suff_a0 = NeumaierSum::new();
-    ws.suff_a1.fill(NeumaierSum::new());
-    ws.suff_a2.fill(NeumaierSum::new());
-    for wb in ws.workers[..n_chunks].iter_mut().rev() {
-        wb.init_act_s0 = suff_a0.total();
-        for j in 0..p {
-            wb.init_act_s1[j] = ws.suff_a1[j].total();
-            ws.suff_a1[j].add(wb.chunk_act_s1[j]);
-        }
-        for k in 0..tri_len {
-            wb.init_act_s2[k] = ws.suff_a2[k].total();
-            ws.suff_a2[k].add(wb.chunk_act_s2[k]);
-        }
-        suff_a0.add(wb.chunk_act_s0);
-    }
-
-    // Phase 3: Parallel chunk evaluation using disjoint slices of comp_s0/s1/s2.
-    std::thread::scope(|scope| {
-        let mut r_rest = ws.r_vals.as_slice();
-        let mut eta_rest = ws.etas.as_slice();
-        let mut cs0_rest = ws.comp_s0.as_mut_slice();
-        let mut cs1_rest = ws.comp_s1.as_mut_slice();
-        let mut cs2_rest = ws.comp_s2.as_mut_slice();
-
-        for (chunk, wb) in chunks.iter().zip(ws.workers.iter_mut()) {
-            let count = chunk.obs_end - chunk.obs_start;
-            let pm_count = chunk.pm_end - chunk.pm_start;
-            let (r_slice, next_r) = r_rest.split_at(count);
-            let (eta_slice, next_eta) = eta_rest.split_at(count);
-            let (cs0_slice, next_cs0) = cs0_rest.split_at_mut(pm_count);
-            let (cs1_slice, next_cs1) = cs1_rest.split_at_mut(pm_count * p);
-            let (cs2_slice, next_cs2) = cs2_rest.split_at_mut(pm_count * tri_len);
-            r_rest = next_r;
-            eta_rest = next_eta;
-            cs0_rest = next_cs0;
-            cs1_rest = next_cs1;
-            cs2_rest = next_cs2;
-
-            let blk_slice = &blocks[chunk.b_start..chunk.b_end];
-            let obs_base = chunk.obs_start;
-            let pm_base = chunk.pm_start;
-            let st_slice = &status_sorted[chunk.obs_start..chunk.obs_end];
-            let w_slice = weights_sorted.map(|w| &w[chunk.obs_start..chunk.obs_end]);
-            let x_slice = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
-
-            scope.spawn(move || {
-                wb.ok = eval_fg_chunk_full(
-                    blk_slice,
-                    obs_base,
-                    pm_base,
-                    st_slice,
-                    w_slice,
-                    x_slice,
-                    eta_slice,
-                    r_slice,
-                    max_eta,
-                    p,
-                    target_cause,
-                    ties,
-                    cs0_slice,
-                    cs1_slice,
-                    cs2_slice,
-                    wb,
-                );
-            });
-        }
-    });
-
-    // Deterministic chunk-order reduction (zero accumulator allocs).
-    let mut ll_sum = NeumaierSum::new();
-    ws.red_score.fill(NeumaierSum::new());
-    ws.red_omega.fill(NeumaierSum::new());
-    for wb in &ws.workers[..n_chunks] {
-        if !wb.ok {
-            return None;
-        }
-        ll_sum.add(wb.ll_out);
-        for j in 0..p {
-            ws.red_score[j].add(wb.score_out[j]);
-        }
-        for k in 0..tri_len {
-            ws.red_omega[k].add(wb.omega_out[k]);
-        }
-    }
-    let ll_val = ll_sum.total();
-    if !ll_val.is_finite() {
-        return None;
-    }
-    let score_vec: Vec<f64> = ws.red_score.iter().map(|&a| a.total()).collect();
-    let omega_vals: Vec<f64> = ws.red_omega.iter().map(|&a| a.total()).collect();
-    let omega = Matrix::from_symmetric_upper(p, &omega_vals).ok()?;
-    Some((ll_val, score_vec, omega))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -920,11 +1361,13 @@ fn eval_fg_ll_only(
     beta: &[f64],
     target_cause: u8,
     ties: TieHandling,
-    ws: &mut FgWorkspace,
+    m_primary: usize,
+    etas_all: &mut [f64],
+    r_all: &mut [f64],
 ) -> Option<f64> {
     let n = status_sorted.len();
     let mut max_eta = f64::NEG_INFINITY;
-    for i in 0..n {
+    for (i, eta_slot) in etas_all.iter_mut().enumerate().take(n) {
         let row = &x_sorted[i * p..(i + 1) * p];
         let eta = dot_unrolled4(row, beta);
         if !eta.is_finite() {
@@ -933,19 +1376,20 @@ fn eval_fg_ll_only(
         if eta > max_eta {
             max_eta = eta;
         }
-        ws.etas[i] = eta;
+        *eta_slot = eta;
     }
 
+    let mut comp_s0_arr = vec![0.0; m_primary];
     let mut comp_s0 = NeumaierSum::new();
     for blk in blocks {
         if let Some(pm) = blk.primary_idx {
-            ws.comp_s0[pm] = comp_s0.total();
+            comp_s0_arr[pm] = comp_s0.total();
         }
         let inv_g = blk.inv_g_left;
         for pos in blk.start..blk.end {
             let w = weights_sorted.map_or(1.0, |ws| ws[pos]);
-            let r = w * (ws.etas[pos] - max_eta).exp();
-            ws.r_vals[pos] = r;
+            let r = w * (etas_all[pos] - max_eta).exp();
+            r_all[pos] = r;
             if inv_g > 0.0 {
                 let st = status_sorted[pos];
                 if st != 0 && st != target_cause {
@@ -957,36 +1401,33 @@ fn eval_fg_ll_only(
 
     let mut act_s0 = NeumaierSum::new();
     let mut ll = NeumaierSum::new();
-
     for blk in blocks.iter().rev() {
         let mut d_count = 0usize;
         let mut w_ev = 0.0;
-        let mut sum_w_eta_shifted = 0.0;
+        let mut sum_w_eta = 0.0;
         let mut d0 = 0.0;
-
         for pos in blk.start..blk.end {
-            let r = ws.r_vals[pos];
+            let r = r_all[pos];
             act_s0.add(r);
             if status_sorted[pos] == target_cause {
                 let w = weights_sorted.map_or(1.0, |ws| ws[pos]);
                 d_count += 1;
                 w_ev += w;
-                sum_w_eta_shifted += w * (ws.etas[pos] - max_eta);
+                sum_w_eta += w * (etas_all[pos] - max_eta);
                 d0 += r;
             }
         }
-
         if let Some(pm) = blk.primary_idx {
-            let s0_tilde = act_s0.total() + blk.g_left * ws.comp_s0[pm];
+            let s0_tilde = act_s0.total() + blk.g_left * comp_s0_arr[pm];
             if !s0_tilde.is_finite() || s0_tilde <= 0.0 {
                 return None;
             }
             if ties == TieHandling::Breslow || d_count == 1 {
-                ll.add(sum_w_eta_shifted - w_ev * s0_tilde.ln());
+                ll.add(sum_w_eta - w_ev * s0_tilde.ln());
             } else {
                 let inv_d = 1.0 / (d_count as f64);
                 let w_bar = w_ev * inv_d;
-                ll.add(sum_w_eta_shifted);
+                ll.add(sum_w_eta);
                 for l in 0..d_count {
                     let phi = (l as f64) * inv_d;
                     let a0 = s0_tilde - phi * d0;
@@ -1000,10 +1441,388 @@ fn eval_fg_ll_only(
     }
 
     let ll_val = ll.total();
-    if ll_val.is_finite() {
-        Some(ll_val)
-    } else {
-        None
+    ll_val.is_finite().then_some(ll_val)
+}
+
+#[derive(Clone, Copy)]
+enum FgCmd {
+    Phase1,
+    Phase2,
+    Phase2b,
+    Phase3,
+    ExactPhase2,
+    ExactPhase3,
+    Stop,
+}
+
+struct FgShared {
+    cmd: FgCmd,
+    beta: Vec<f64>,
+    max_eta: f64,
+    chunk_max_eta: Vec<f64>,
+    chunk_ok: Vec<bool>,
+    chunk_comp_s0: Vec<f64>,
+    chunk_comp_s1: Vec<f64>,
+    chunk_comp_s2: Vec<f64>,
+    spill_comp0: Vec<f64>,
+    spill_comp1: Vec<f64>,
+    spill_comp2: Vec<f64>,
+    chunk_act_s0: Vec<f64>,
+    chunk_act_s1: Vec<f64>,
+    chunk_act_s2: Vec<f64>,
+    init_comp_s0: Vec<f64>,
+    init_comp_s1: Vec<f64>,
+    init_comp_s2: Vec<f64>,
+    init_act_s0: Vec<f64>,
+    init_act_s1: Vec<f64>,
+    init_act_s2: Vec<f64>,
+    chunk_h_act: Vec<f64>,
+    chunk_h_comp: Vec<f64>,
+    init_h_act: Vec<f64>,
+    init_h_comp: Vec<f64>,
+    chunk_ll: Vec<f64>,
+    chunk_score: Vec<f64>,
+    chunk_omega: Vec<f64>,
+    chunk_pos_omega: Vec<f64>,
+    chunk_neg_omega: Vec<f64>,
+}
+
+impl FgShared {
+    fn new(n_chunks: usize, p: usize) -> Self {
+        let tri_len = p * (p + 1) / 2;
+        Self {
+            cmd: FgCmd::Stop,
+            beta: vec![0.0; p],
+            max_eta: f64::NEG_INFINITY,
+            chunk_max_eta: vec![f64::NEG_INFINITY; n_chunks],
+            chunk_ok: vec![true; n_chunks],
+            chunk_comp_s0: vec![0.0; n_chunks],
+            chunk_comp_s1: vec![0.0; n_chunks * p],
+            chunk_comp_s2: vec![0.0; n_chunks * tri_len],
+            spill_comp0: vec![0.0; n_chunks],
+            spill_comp1: vec![0.0; n_chunks * p],
+            spill_comp2: vec![0.0; n_chunks * tri_len],
+            chunk_act_s0: vec![0.0; n_chunks],
+            chunk_act_s1: vec![0.0; n_chunks * p],
+            chunk_act_s2: vec![0.0; n_chunks * tri_len],
+            init_comp_s0: vec![0.0; n_chunks],
+            init_comp_s1: vec![0.0; n_chunks * p],
+            init_comp_s2: vec![0.0; n_chunks * tri_len],
+            init_act_s0: vec![0.0; n_chunks],
+            init_act_s1: vec![0.0; n_chunks * p],
+            init_act_s2: vec![0.0; n_chunks * tri_len],
+            chunk_h_act: vec![0.0; n_chunks],
+            chunk_h_comp: vec![0.0; n_chunks],
+            init_h_act: vec![0.0; n_chunks],
+            init_h_comp: vec![0.0; n_chunks],
+            chunk_ll: vec![0.0; n_chunks],
+            chunk_score: vec![0.0; n_chunks * p],
+            chunk_omega: vec![0.0; n_chunks * tri_len],
+            chunk_pos_omega: vec![0.0; n_chunks * tri_len],
+            chunk_neg_omega: vec![0.0; n_chunks * tri_len],
+        }
+    }
+}
+
+/// Exact fallback `Phase 2` computing full chunk totals `(comp_s0..2, act_s0..2)` on demand.
+#[allow(clippy::too_many_arguments)]
+fn fg_exact_phase2_totals(
+    blocks: &[TimeBlock],
+    chunk: FgChunk,
+    status_sorted: &[u8],
+    weights_sorted: Option<&[f64]>,
+    x_sorted: &[f64],
+    max_eta: f64,
+    p: usize,
+    target_cause: u8,
+    cs: &mut FgChunkState,
+) {
+    let tri_len = p * (p + 1) / 2;
+    let obs_base = chunk.obs_start;
+    let x_chunk = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
+    let st_chunk = &status_sorted[chunk.obs_start..chunk.obs_end];
+    let w_chunk = weights_sorted.map(|w| &w[chunk.obs_start..chunk.obs_end]);
+    match w_chunk {
+        Some(ws) => {
+            for ((r_slot, &eta), &w) in cs.r_vals.iter_mut().zip(cs.etas.iter()).zip(ws.iter()) {
+                *r_slot = w * (eta - max_eta).exp();
+            }
+        }
+        None => {
+            for (r_slot, &eta) in cs.r_vals.iter_mut().zip(cs.etas.iter()) {
+                *r_slot = (eta - max_eta).exp();
+            }
+        }
+    }
+
+    let mut comp_s0 = NeumaierSum::new();
+    cs.comp_s1.fill(NeumaierSum::new());
+    cs.comp_s2.fill(NeumaierSum::new());
+    let mut act_s0 = NeumaierSum::new();
+    cs.act_s1.fill(NeumaierSum::new());
+    cs.act_s2.fill(NeumaierSum::new());
+    let mut comp_r = Vec::with_capacity(64);
+    let mut comp_x = Vec::with_capacity(64 * p);
+
+    for blk in &blocks[chunk.b_start..chunk.b_end] {
+        let b_start = blk.start - obs_base;
+        let b_end = blk.end - obs_base;
+        let inv_g = blk.inv_g_left;
+        let mut cur = b_start;
+        while cur < b_end {
+            let batch_end = (cur + 64).min(b_end);
+            let mut a0 = 0.0;
+            cs.a1.fill(0.0);
+            cs.a2.fill(0.0);
+            accum_batch_s0_s1_s2_upper(
+                &x_chunk[cur * p..batch_end * p],
+                &cs.r_vals[cur..batch_end],
+                p,
+                &mut a0,
+                &mut cs.a1,
+                &mut cs.a2,
+            );
+            act_s0.add(a0);
+            for j in 0..p {
+                cs.act_s1[j].add(cs.a1[j]);
+            }
+            for k in 0..tri_len {
+                cs.act_s2[k].add(cs.a2[k]);
+            }
+            if inv_g > 0.0 {
+                comp_r.clear();
+                comp_x.clear();
+                for pos in cur..batch_end {
+                    let st = st_chunk[pos];
+                    if st != 0 && st != target_cause {
+                        comp_r.push(cs.r_vals[pos] * inv_g);
+                        comp_x.extend_from_slice(&x_chunk[pos * p..(pos + 1) * p]);
+                    }
+                }
+                if !comp_r.is_empty() {
+                    let mut c0 = 0.0;
+                    cs.c1.fill(0.0);
+                    cs.c2.fill(0.0);
+                    accum_batch_s0_s1_s2_upper(
+                        &comp_x, &comp_r, p, &mut c0, &mut cs.c1, &mut cs.c2,
+                    );
+                    comp_s0.add(c0);
+                    for j in 0..p {
+                        cs.comp_s1[j].add(cs.c1[j]);
+                    }
+                    for k in 0..tri_len {
+                        cs.comp_s2[k].add(cs.c2[k]);
+                    }
+                }
+            }
+            cur = batch_end;
+        }
+    }
+    cs.chunk_comp_s0 = comp_s0.total();
+    cs.chunk_act_s0 = act_s0.total();
+    for j in 0..p {
+        cs.chunk_comp_s1[j] = cs.comp_s1[j].total();
+        cs.chunk_act_s1[j] = cs.act_s1[j].total();
+    }
+    for k in 0..tri_len {
+        cs.chunk_comp_s2[k] = cs.comp_s2[k].total();
+        cs.chunk_act_s2[k] = cs.act_s2[k].total();
+    }
+    cs.spill_comp0 = 0.0;
+    cs.spill_comp1.fill(0.0);
+    cs.spill_comp2.fill(0.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fg_worker_cmd(
+    cid: usize,
+    cmd: FgCmd,
+    blocks: &[TimeBlock],
+    chunk: FgChunk,
+    status_sorted: &[u8],
+    weights_sorted: Option<&[f64]>,
+    x_sorted: &[f64],
+    p: usize,
+    target_cause: u8,
+    ties: TieHandling,
+    shared: &Mutex<FgShared>,
+    cs: &mut FgChunkState,
+) {
+    let tri_len = p * (p + 1) / 2;
+    match cmd {
+        FgCmd::Phase1 => {
+            let beta = {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.beta.clone()
+            };
+            let x_slice = &x_sorted[chunk.obs_start * p..chunk.obs_end * p];
+            let mut m_eta = f64::NEG_INFINITY;
+            let mut ok = true;
+            for (i, slot) in cs.etas.iter_mut().enumerate() {
+                let eta = dot_unrolled4(&x_slice[i * p..(i + 1) * p], &beta);
+                if !eta.is_finite() {
+                    ok = false;
+                    break;
+                }
+                if eta > m_eta {
+                    m_eta = eta;
+                }
+                *slot = eta;
+            }
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.chunk_max_eta[cid] = m_eta;
+            g.chunk_ok[cid] = ok;
+        }
+        FgCmd::Phase2 => {
+            let max_eta = {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.max_eta
+            };
+            cs.max_eta = max_eta;
+            fg_phase2_buckets(
+                blocks,
+                chunk,
+                status_sorted,
+                weights_sorted,
+                x_sorted,
+                max_eta,
+                p,
+                target_cause,
+                ties,
+                cs,
+            );
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.chunk_comp_s0[cid] = cs.chunk_comp_s0;
+            g.chunk_comp_s1[cid * p..(cid + 1) * p].copy_from_slice(&cs.chunk_comp_s1);
+            g.spill_comp0[cid] = cs.spill_comp0;
+            g.spill_comp1[cid * p..(cid + 1) * p].copy_from_slice(&cs.spill_comp1);
+            g.chunk_act_s0[cid] = cs.chunk_act_s0;
+            g.chunk_act_s1[cid * p..(cid + 1) * p].copy_from_slice(&cs.chunk_act_s1);
+            if cs.buckets.is_none() {
+                g.chunk_comp_s2[cid * tri_len..(cid + 1) * tri_len]
+                    .copy_from_slice(&cs.chunk_comp_s2);
+                g.spill_comp2[cid * tri_len..(cid + 1) * tri_len].copy_from_slice(&cs.spill_comp2);
+                g.chunk_act_s2[cid * tri_len..(cid + 1) * tri_len]
+                    .copy_from_slice(&cs.chunk_act_s2);
+            }
+        }
+        FgCmd::Phase2b => {
+            {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                cs.init_comp_s0 = g.init_comp_s0[cid];
+                cs.init_comp_s1
+                    .copy_from_slice(&g.init_comp_s1[cid * p..(cid + 1) * p]);
+                cs.init_act_s0 = g.init_act_s0[cid];
+                cs.init_act_s1
+                    .copy_from_slice(&g.init_act_s1[cid * p..(cid + 1) * p]);
+            }
+            let h_opt = fg_phase2b_abel_scalars(p, ties, cs);
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((h_act, h_comp)) = h_opt {
+                g.chunk_ok[cid] = true;
+                g.chunk_h_act[cid] = h_act;
+                g.chunk_h_comp[cid] = h_comp;
+                g.chunk_ll[cid] = cs.ll_out;
+                g.chunk_neg_omega[cid * tri_len..(cid + 1) * tri_len]
+                    .copy_from_slice(&cs.neg_omega_out);
+            } else {
+                g.chunk_ok[cid] = false;
+            }
+        }
+        FgCmd::Phase3 => {
+            let (init_h_act, init_h_comp) = {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                (g.init_h_act[cid], g.init_h_comp[cid])
+            };
+            let ok = fg_phase3_abel_pos(
+                blocks,
+                chunk,
+                status_sorted,
+                x_sorted,
+                p,
+                target_cause,
+                init_h_act,
+                init_h_comp,
+                cs,
+            );
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.chunk_ok[cid] = ok;
+            if ok {
+                g.chunk_score[cid * p..(cid + 1) * p].copy_from_slice(&cs.score_out);
+                g.chunk_pos_omega[cid * tri_len..(cid + 1) * tri_len]
+                    .copy_from_slice(&cs.pos_omega_out);
+            }
+        }
+        FgCmd::ExactPhase2 => {
+            let max_eta = {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.max_eta
+            };
+            cs.max_eta = max_eta;
+            fg_exact_phase2_totals(
+                blocks,
+                chunk,
+                status_sorted,
+                weights_sorted,
+                x_sorted,
+                max_eta,
+                p,
+                target_cause,
+                cs,
+            );
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.chunk_comp_s0[cid] = cs.chunk_comp_s0;
+            g.chunk_comp_s1[cid * p..(cid + 1) * p].copy_from_slice(&cs.chunk_comp_s1);
+            g.chunk_comp_s2[cid * tri_len..(cid + 1) * tri_len].copy_from_slice(&cs.chunk_comp_s2);
+            g.spill_comp0[cid] = cs.spill_comp0;
+            g.spill_comp1[cid * p..(cid + 1) * p].copy_from_slice(&cs.spill_comp1);
+            g.spill_comp2[cid * tri_len..(cid + 1) * tri_len].copy_from_slice(&cs.spill_comp2);
+            g.chunk_act_s0[cid] = cs.chunk_act_s0;
+            g.chunk_act_s1[cid * p..(cid + 1) * p].copy_from_slice(&cs.chunk_act_s1);
+            g.chunk_act_s2[cid * tri_len..(cid + 1) * tri_len].copy_from_slice(&cs.chunk_act_s2);
+        }
+        FgCmd::ExactPhase3 => {
+            let max_eta = {
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                cs.init_comp_s0 = g.init_comp_s0[cid];
+                cs.init_comp_s1
+                    .copy_from_slice(&g.init_comp_s1[cid * p..(cid + 1) * p]);
+                cs.init_comp_s2
+                    .copy_from_slice(&g.init_comp_s2[cid * tri_len..(cid + 1) * tri_len]);
+                cs.init_act_s0 = g.init_act_s0[cid];
+                cs.init_act_s1
+                    .copy_from_slice(&g.init_act_s1[cid * p..(cid + 1) * p]);
+                cs.init_act_s2
+                    .copy_from_slice(&g.init_act_s2[cid * tri_len..(cid + 1) * tri_len]);
+                g.max_eta
+            };
+            let pm_cnt = chunk.pm_end - chunk.pm_start;
+            if cs.comp_s0_fb.len() < pm_cnt {
+                cs.comp_s0_fb.resize(pm_cnt, 0.0);
+                cs.comp_s1_fb.resize(pm_cnt * p, 0.0);
+                cs.comp_s2_fb.resize(pm_cnt * tri_len, 0.0);
+            }
+            let ok = eval_fg_chunk_fallback(
+                blocks,
+                chunk,
+                status_sorted,
+                weights_sorted,
+                x_sorted,
+                max_eta,
+                p,
+                target_cause,
+                ties,
+                cs,
+            );
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.chunk_ok[cid] = ok;
+            if ok {
+                g.chunk_ll[cid] = cs.ll_out;
+                g.chunk_score[cid * p..(cid + 1) * p].copy_from_slice(&cs.score_out);
+                g.chunk_omega[cid * tri_len..(cid + 1) * tri_len].copy_from_slice(&cs.omega_out);
+            }
+        }
+        FgCmd::Stop => {}
     }
 }
 
@@ -1017,6 +1836,7 @@ fn compute_variance_and_baseline(
     weights_sorted: Option<&[f64]>,
     x_orig_sorted: &[f64],
     p: usize,
+    m_primary: usize,
     max_eta_orig: f64,
     r_weighted_sorted: &[f64],
     omega_inv: &Matrix,
@@ -1029,8 +1849,6 @@ fn compute_variance_and_baseline(
     let tri_len = p * (p + 1) / 2;
     let inv_shift = (-max_eta_orig).exp();
 
-    // Reuse precomputed r_weighted_sorted = w_i * exp(eta_orig - max_eta_orig).
-    // For unit-weight influence vectors, divide by w_i only when weights are present.
     let r_unit_owned: Option<Vec<f64>> = weights_sorted.map(|ws| {
         r_weighted_sorted
             .iter()
@@ -1040,14 +1858,14 @@ fn compute_variance_and_baseline(
     });
     let r_unit_vec: &[f64] = r_unit_owned.as_deref().unwrap_or(r_weighted_sorted);
 
-    let m_primary = blocks.iter().filter(|b| b.primary_idx.is_some()).count();
-
-    // Forward pass: snapshot prior competing-event S^(0) and S^(1) on original x.
+    // Forward pass: snapshot prior competing-event S^(0) and S^(1).
     let mut comp_s0_snap = vec![0.0; m_primary];
     let mut comp_s1_snap = vec![0.0; m_primary * p];
     let mut comp_s0 = NeumaierSum::new();
     let mut comp_s1 = vec![NeumaierSum::new(); p];
     let mut c1 = vec![0.0; p];
+    let mut comp_r_buf = Vec::with_capacity(64);
+    let mut comp_x_buf = Vec::with_capacity(64 * p);
 
     for blk in blocks {
         if let Some(pm) = blk.primary_idx {
@@ -1058,31 +1876,34 @@ fn compute_variance_and_baseline(
         }
         if blk.inv_g_left > 0.0 {
             let inv_g = blk.inv_g_left;
-            let mut cur = blk.start;
-            while cur < blk.end {
-                let batch_end = (cur + 64).min(blk.end);
-                let mut c0 = 0.0;
-                let mut any_comp = false;
-                for pos in cur..batch_end {
-                    let st = status_sorted[pos];
-                    if st != 0 && st != target_cause {
-                        if !any_comp {
-                            c1.fill(0.0);
-                            any_comp = true;
+            comp_r_buf.clear();
+            comp_x_buf.clear();
+            for pos in blk.start..blk.end {
+                let st = status_sorted[pos];
+                if st != 0 && st != target_cause {
+                    comp_r_buf.push(r_weighted_sorted[pos] * inv_g);
+                    comp_x_buf.extend_from_slice(&x_orig_sorted[pos * p..(pos + 1) * p]);
+                    if comp_r_buf.len() == 64 {
+                        let mut c0 = 0.0;
+                        c1.fill(0.0);
+                        accum_batch_s0_s1(&comp_x_buf, &comp_r_buf, p, &mut c0, &mut c1);
+                        comp_s0.add(c0);
+                        for j in 0..p {
+                            comp_s1[j].add(c1[j]);
                         }
-                        let r_tilde = r_weighted_sorted[pos] * inv_g;
-                        let row = &x_orig_sorted[pos * p..(pos + 1) * p];
-                        c0 += r_tilde;
-                        axpy_unrolled4(&mut c1, r_tilde, row);
+                        comp_r_buf.clear();
+                        comp_x_buf.clear();
                     }
                 }
-                if any_comp {
-                    comp_s0.add(c0);
-                    for j in 0..p {
-                        comp_s1[j].add(c1[j]);
-                    }
+            }
+            if !comp_r_buf.is_empty() {
+                let mut c0 = 0.0;
+                c1.fill(0.0);
+                accum_batch_s0_s1(&comp_x_buf, &comp_r_buf, p, &mut c0, &mut c1);
+                comp_s0.add(c0);
+                for j in 0..p {
+                    comp_s1[j].add(c1[j]);
                 }
-                cur = batch_end;
             }
         }
     }
@@ -1104,32 +1925,18 @@ fn compute_variance_and_baseline(
     let mut d1 = vec![0.0; p];
 
     for blk in blocks.iter().rev() {
-        let has_primary = blk.primary_idx.is_some();
-        let mut d_count = 0usize;
-        let mut w_ev = 0.0;
-        let mut d0 = 0.0;
-        if has_primary {
-            d1.fill(0.0);
-        }
-
         let mut cur = blk.start;
         while cur < blk.end {
             let batch_end = (cur + 64).min(blk.end);
             let mut a0 = 0.0;
             a1.fill(0.0);
-            for pos in cur..batch_end {
-                let r = r_weighted_sorted[pos];
-                let row = &x_orig_sorted[pos * p..(pos + 1) * p];
-                a0 += r;
-                axpy_unrolled4(&mut a1, r, row);
-                if has_primary && status_sorted[pos] == target_cause {
-                    let w = weights_sorted.map_or(1.0, |ws| ws[pos]);
-                    d_count += 1;
-                    w_ev += w;
-                    d0 += r;
-                    axpy_unrolled4(&mut d1, r, row);
-                }
-            }
+            accum_batch_s0_s1(
+                &x_orig_sorted[cur * p..batch_end * p],
+                &r_weighted_sorted[cur..batch_end],
+                p,
+                &mut a0,
+                &mut a1,
+            );
             act_s0.add(a0);
             for j in 0..p {
                 act_s1[j].add(a1[j]);
@@ -1138,6 +1945,25 @@ fn compute_variance_and_baseline(
         }
 
         if let Some(pm) = blk.primary_idx {
+            let mut d_count = 0usize;
+            let mut w_ev = 0.0;
+            let mut d0 = 0.0;
+            if ties == TieHandling::Efron {
+                d1.fill(0.0);
+            }
+            for pos in blk.start..blk.end {
+                if status_sorted[pos] == target_cause {
+                    let w = weights_sorted.map_or(1.0, |ws| ws[pos]);
+                    d_count += 1;
+                    w_ev += w;
+                    if ties == TieHandling::Efron {
+                        let r = r_weighted_sorted[pos];
+                        d0 += r;
+                        axpy_unrolled4(&mut d1, r, &x_orig_sorted[pos * p..(pos + 1) * p]);
+                    }
+                }
+            }
+
             let g_m = blk.g_left;
             let s0_t = act_s0.total() + g_m * comp_s0_snap[pm];
             if !s0_t.is_finite() || s0_t <= 0.0 {
@@ -1219,7 +2045,7 @@ fn compute_variance_and_baseline(
         baseline_cum_subhazard.push(h0_acc.total());
     }
 
-    // Prefix sums over primary event times (for t_m <= T_i or t_m < T_i).
+    // Prefix sums over primary event times.
     let mut pref_a = vec![0.0; m_primary + 1];
     let mut pref_b = vec![0.0; (m_primary + 1) * p];
     let mut acc_a = NeumaierSum::new();
@@ -1233,7 +2059,7 @@ fn compute_variance_and_baseline(
         }
     }
 
-    // Suffix sums over primary event times (for t_m > T_i or t_m > c_r).
+    // Suffix sums over primary event times.
     let mut suff_ag = vec![0.0; m_primary + 1];
     let mut suff_bg = vec![0.0; (m_primary + 1) * p];
     let mut sacc_a = NeumaierSum::new();
@@ -1290,10 +2116,6 @@ fn compute_variance_and_baseline(
                 let inv_pi = 1.0 / pi_r;
                 let hazard_c = dc_r * inv_pi;
                 for j in 0..p {
-                    // Exact Fine & Gray (1999, eq. 9) censoring-martingale influence weight:
-                    // q(u) = -sum_j int (x_j - xbar(t)) w_j(t) I(t > u >= T_j) dM_{j1}(t),
-                    // where dM_{j1}(t) = -e^{eta_j} dLambda_{10}(t) for competing-risk subjects,
-                    // cancelling the leading minus sign to yield +(c1 * ag - c0 * bg).
                     let q_j = c1_acc[j].total() * ag - c0 * bg[j];
                     let qp = q_j * inv_pi;
                     q_over_pi[r * p + j] = qp;
@@ -1308,13 +2130,15 @@ fn compute_variance_and_baseline(
         }
     }
 
-    // Accumulate Sigma = sum_{i=1}^N (w_i * (eta_i + psi_i)) (w_i * (eta_i + psi_i))^T
-    // (parallelized across chunks via std::thread::scope for large N).
+    // Parallel Sigma = sum (w_i * (eta_i + psi_i))(w_i * (eta_i + psi_i))^T using 4-row tiled batching.
     let accumulate_sigma_chunk = |blk_slice: &[TimeBlock], out: &mut [f64]| {
         let mut sigma_local = vec![NeumaierSum::new(); tri_len];
         let mut batch_sigma = vec![0.0; tri_len];
+        let mut infl_buf = vec![0.0; 64 * p];
+        let mut ones_buf = [1.0_f64; 64];
         let mut batch_cnt = 0usize;
-        let mut infl = vec![0.0; p];
+        let mut dummy_s0 = 0.0;
+        let mut dummy_s1 = vec![0.0; p];
 
         let mut le_cnt = blk_slice
             .first()
@@ -1340,6 +2164,7 @@ fn compute_variance_and_baseline(
                 let r_unit = r_unit_vec[pos];
                 let row = &x_orig_sorted[pos * p..(pos + 1) * p];
                 let st_i = status_sorted[pos];
+                let infl = &mut infl_buf[batch_cnt * p..(batch_cnt + 1) * p];
 
                 if st_i == target_cause {
                     if let Some(pm) = blk.primary_idx {
@@ -1381,22 +2206,39 @@ fn compute_variance_and_baseline(
                     }
                 }
 
-                add_outer_upper_unrolled4(&mut batch_sigma, 1.0, &infl);
                 batch_cnt += 1;
                 if batch_cnt == 64 {
+                    batch_sigma.fill(0.0);
+                    accum_batch_s0_s1_s2_upper(
+                        &infl_buf[..64 * p],
+                        &ones_buf,
+                        p,
+                        &mut dummy_s0,
+                        &mut dummy_s1,
+                        &mut batch_sigma,
+                    );
                     for k in 0..tri_len {
                         sigma_local[k].add(batch_sigma[k]);
                     }
-                    batch_sigma.fill(0.0);
                     batch_cnt = 0;
                 }
             }
         }
         if batch_cnt > 0 {
+            batch_sigma.fill(0.0);
+            accum_batch_s0_s1_s2_upper(
+                &infl_buf[..batch_cnt * p],
+                &ones_buf[..batch_cnt],
+                p,
+                &mut dummy_s0,
+                &mut dummy_s1,
+                &mut batch_sigma,
+            );
             for k in 0..tri_len {
                 sigma_local[k].add(batch_sigma[k]);
             }
         }
+        let _ = &mut ones_buf;
         for (slot, acc) in out.iter_mut().zip(sigma_local) {
             *slot = acc.total();
         }
@@ -1516,38 +2358,102 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
     }
     let g_km = kaplan_meier(&censor_surv, &NonparametricConfig::default())?;
 
-    // 2. Standardize covariates in parallel (reject constant columns).
-    let std_x = standardize_columns_strict_parallel(x, &data.covariate_names, workers)?;
-    let x_std_slice = std_x.matrix.as_slice();
-    let scales = &std_x.scales;
+    // 2. Compute column means/scales without allocating an intermediate N x p standardized matrix.
+    let (means, scales) = column_stats_strict_parallel(x, &data.covariate_names, workers)?;
+    let inv_scales: Vec<f64> = scales.iter().map(|&s| 1.0 / s).collect();
+    let x_orig_slice = x.as_slice();
 
-    // 3. Sort observations ascending by time and pack into contiguous sorted flat arrays.
-    let mut order_asc: Vec<usize> = (0..n).collect();
-    order_asc.sort_unstable_by(|&a, &b| {
-        data.times[a]
-            .total_cmp(&data.times[b])
-            .then_with(|| a.cmp(&b))
-    });
+    // 3. Contiguous ascending sort + fused standardize-and-pack into `x_std_sorted`.
+    let mut sort_items: Vec<FgSortItem> = Vec::with_capacity(n);
+    for (idx, (&time, &status)) in data.times.iter().zip(data.status.iter()).enumerate() {
+        sort_items.push(FgSortItem { time, status, idx });
+    }
+    sort_items.sort_unstable_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.idx.cmp(&b.idx)));
 
     let mut x_std_sorted = vec![0.0; n * p];
     let mut status_sorted = vec![0u8; n];
-    for (pos, &idx) in order_asc.iter().enumerate() {
-        x_std_sorted[pos * p..(pos + 1) * p].copy_from_slice(&x_std_slice[idx * p..(idx + 1) * p]);
-        status_sorted[pos] = data.status[idx];
+    if workers > 1 && n >= 16_384 {
+        let chunk_rows = n.div_ceil(workers);
+        let means_ref = &means;
+        let inv_ref = &inv_scales;
+        std::thread::scope(|scope| {
+            let mut item_rest = sort_items.as_slice();
+            let mut x_rest = x_std_sorted.as_mut_slice();
+            let mut st_rest = status_sorted.as_mut_slice();
+            while !item_rest.is_empty() {
+                let take = chunk_rows.min(item_rest.len());
+                let (it_c, it_n) = item_rest.split_at(take);
+                let (x_c, x_n) = x_rest.split_at_mut(take * p);
+                let (st_c, st_n) = st_rest.split_at_mut(take);
+                item_rest = it_n;
+                x_rest = x_n;
+                st_rest = st_n;
+                scope.spawn(move || {
+                    for (pos, it) in it_c.iter().enumerate() {
+                        st_c[pos] = it.status;
+                        let src = &x_orig_slice[it.idx * p..(it.idx + 1) * p];
+                        let dst = &mut x_c[pos * p..(pos + 1) * p];
+                        let (sc, srem) = src.as_chunks::<4>();
+                        let (mc, mrem) = means_ref.as_chunks::<4>();
+                        let (ic, irem) = inv_ref.as_chunks::<4>();
+                        let (dc, drem) = dst.as_chunks_mut::<4>();
+                        for (((s4, m4), i4), d4) in
+                            sc.iter().zip(mc.iter()).zip(ic.iter()).zip(dc.iter_mut())
+                        {
+                            d4[0] = (s4[0] - m4[0]) * i4[0];
+                            d4[1] = (s4[1] - m4[1]) * i4[1];
+                            d4[2] = (s4[2] - m4[2]) * i4[2];
+                            d4[3] = (s4[3] - m4[3]) * i4[3];
+                        }
+                        for (((&sv, &mv), &iv), dv) in srem
+                            .iter()
+                            .zip(mrem.iter())
+                            .zip(irem.iter())
+                            .zip(drem.iter_mut())
+                        {
+                            *dv = (sv - mv) * iv;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (pos, it) in sort_items.iter().enumerate() {
+            status_sorted[pos] = it.status;
+            let src = &x_orig_slice[it.idx * p..(it.idx + 1) * p];
+            let dst = &mut x_std_sorted[pos * p..(pos + 1) * p];
+            for j in 0..p {
+                dst[j] = (src[j] - means[j]) * inv_scales[j];
+            }
+        }
     }
     let weights_sorted = data
         .weights
         .as_deref()
-        .map(|ws| order_asc.iter().map(|&idx| ws[idx]).collect::<Vec<f64>>());
+        .map(|ws| sort_items.iter().map(|it| ws[it.idx]).collect::<Vec<f64>>());
 
+    // Precompute constant sum of weighted primary-event covariates once before Newton loop.
+    let mut prim_wx_accs = vec![NeumaierSum::new(); p];
+    for pos in 0..n {
+        if status_sorted[pos] == config.target_cause {
+            let w = weights_sorted.as_deref().map_or(1.0, |ws| ws[pos]);
+            let row = &x_std_sorted[pos * p..(pos + 1) * p];
+            for (acc, &xv) in prim_wx_accs.iter_mut().zip(row.iter()) {
+                acc.add(w * xv);
+            }
+        }
+    }
+    let total_prim_wx: Vec<f64> = prim_wx_accs.into_iter().map(NeumaierSum::total).collect();
+
+    // Build ascending time blocks and count primary event blocks.
     let mut blocks: Vec<TimeBlock> = Vec::new();
     let mut m_primary = 0usize;
     let mut pos = 0;
     while pos < n {
-        let t = data.times[order_asc[pos]];
+        let t = sort_items[pos].time;
         let start = pos;
         let mut has_primary = false;
-        while pos < n && data.times[order_asc[pos]] == t {
+        while pos < n && sort_items[pos].time == t {
             if status_sorted[pos] == config.target_cause {
                 has_primary = true;
             }
@@ -1568,17 +2474,57 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
             start,
             end: pos,
             primary_idx,
+            act_bucket: usize::MAX,
+            comp_bucket: usize::MAX,
         });
     }
 
-    // Partition blocks into contiguous chunks for multi-core prefix/suffix evaluation.
-    let n_chunks = if workers > 1 && n >= 8_192 && blocks.len() >= 2 {
-        workers.min(blocks.len())
+    // Assign exact primary-interval bucket indices for single-pass aggregation.
+    let mut cur_pm = 0usize;
+    for blk in &mut blocks {
+        if let Some(k) = blk.primary_idx {
+            blk.act_bucket = k;
+            blk.comp_bucket = if k + 1 < m_primary { k + 1 } else { usize::MAX };
+            cur_pm += 1;
+        } else if cur_pm == 0 {
+            blk.act_bucket = usize::MAX;
+            blk.comp_bucket = 0;
+        } else if cur_pm == m_primary {
+            blk.act_bucket = m_primary - 1;
+            blk.comp_bucket = usize::MAX;
+        } else {
+            blk.act_bucket = cur_pm - 1;
+            blk.comp_bucket = cur_pm;
+        }
+    }
+
+    let tri_len = p * (p + 1) / 2;
+    let use_buckets = m_primary >= 1 && {
+        // Compact O(p) Abel Fine-Gray bucket cache: zero b2/d2/sum_wx arrays!
+        let bytes_per_pm = (7 + 2 * p) * 8;
+        m_primary.saturating_mul(bytes_per_pm) <= MAX_FG_BUCKET_BYTES
+    };
+
+    // Partition blocks aligned on primary-event boundaries so every chunk owns disjoint buckets.
+    let n_chunks = if workers > 1 && n >= 8_192 && m_primary >= 2 {
+        workers.min(m_primary)
     } else {
         1
     };
     let mut chunks = Vec::with_capacity(n_chunks);
     if n_chunks == 1 {
+        let mut n_tie_pm = 0usize;
+        for blk in &blocks {
+            if blk.primary_idx.is_some() {
+                let d_cnt = status_sorted[blk.start..blk.end]
+                    .iter()
+                    .filter(|&&st| st == config.target_cause)
+                    .count();
+                if d_cnt > 1 {
+                    n_tie_pm += 1;
+                }
+            }
+        }
         chunks.push(FgChunk {
             b_start: 0,
             b_end: blocks.len(),
@@ -1586,37 +2532,59 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
             obs_end: n,
             pm_start: 0,
             pm_end: m_primary,
+            n_tie_pm,
         });
     } else {
         let mut b_cur = 0usize;
         let mut pm_cur = 0usize;
         for c in 0..n_chunks {
-            if b_cur >= blocks.len() {
+            if b_cur >= blocks.len() || pm_cur >= m_primary {
                 break;
             }
-            let target_obs = ((c + 1) * n) / n_chunks;
             let b_start = b_cur;
             let obs_start = blocks[b_start].start;
             let pm_start = pm_cur;
+            let mut n_tie_pm = 0usize;
             if c + 1 == n_chunks {
                 while b_cur < blocks.len() {
                     if blocks[b_cur].primary_idx.is_some() {
+                        let d_cnt = status_sorted[blocks[b_cur].start..blocks[b_cur].end]
+                            .iter()
+                            .filter(|&&st| st == config.target_cause)
+                            .count();
+                        if d_cnt > 1 {
+                            n_tie_pm += 1;
+                        }
                         pm_cur += 1;
                     }
                     b_cur += 1;
                 }
             } else {
-                while b_cur < blocks.len() && blocks[b_cur].end < target_obs {
-                    if blocks[b_cur].primary_idx.is_some() {
+                let target_obs = ((c + 1) * n) / n_chunks;
+                let mut found_primary = false;
+                while b_cur < blocks.len() {
+                    let is_pm = blocks[b_cur].primary_idx.is_some();
+                    let blk_end = blocks[b_cur].end;
+                    if is_pm {
+                        let d_cnt = status_sorted[blocks[b_cur].start..blk_end]
+                            .iter()
+                            .filter(|&&st| st == config.target_cause)
+                            .count();
+                        if d_cnt > 1 {
+                            n_tie_pm += 1;
+                        }
                         pm_cur += 1;
+                        found_primary = true;
                     }
                     b_cur += 1;
-                }
-                if b_cur == b_start {
-                    if blocks[b_cur].primary_idx.is_some() {
-                        pm_cur += 1;
+                    // End strictly on a primary event block so bucket ranges are disjoint.
+                    if found_primary && blk_end >= target_obs {
+                        break;
                     }
-                    b_cur += 1;
+                    // Reserve at least 1 primary event for each remaining chunk.
+                    if found_primary && (m_primary - pm_cur) <= (n_chunks - c - 1) {
+                        break;
+                    }
                 }
             }
             let obs_end = blocks[b_cur - 1].end;
@@ -1627,35 +2595,30 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
                 obs_end,
                 pm_start,
                 pm_end: pm_cur,
+                n_tie_pm,
             });
         }
     }
 
     let weights_ref = weights_sorted.as_deref();
-    let mut ws = FgWorkspace::new(n, m_primary, p, chunks.len());
+    let total_chunks = chunks.len();
+    let use_parallel = workers > 1 && total_chunks >= 2;
 
-    // 4. Null evaluation at beta = 0.
+    let mut chunk_states: Vec<FgChunkState> = chunks
+        .iter()
+        .map(|&ch| {
+            let obs_cnt = ch.obs_end - ch.obs_start;
+            let pm_cnt = ch.pm_end - ch.pm_start;
+            let bcache = if use_buckets {
+                Some(FgBucketCache::new(pm_cnt, ch.n_tie_pm, p, config.ties))
+            } else {
+                None
+            };
+            FgChunkState::new(obs_cnt, pm_cnt, p, bcache)
+        })
+        .collect();
+
     let zero_beta = vec![0.0; p];
-    let (ll_null, score_null, omega_null) = eval_fg_full(
-        &blocks,
-        &chunks,
-        &status_sorted,
-        weights_ref,
-        &x_std_sorted,
-        p,
-        &zero_beta,
-        config.target_cause,
-        config.ties,
-        &mut ws,
-    )
-    .ok_or_else(|| CoxphError::SingularMatrix {
-        context: "fit_fine_gray (null evaluation)".to_string(),
-        min_pivot: 0.0,
-    })?;
-
-    // Reject rank-deficient / collinear design matrices immediately before Newton iterations.
-    let _ = solve_spd_or_pivoted(&omega_null, &score_null, config.singular_tol)?;
-
     let mut beta_std = match &config.init_beta {
         Some(init) => init
             .iter()
@@ -1665,163 +2628,753 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
         None => vec![0.0; p],
     };
 
-    let (mut ll, mut score, mut omega) = if config.init_beta.is_none() {
-        (ll_null, score_null, omega_null)
-    } else {
-        eval_fg_full(
-            &blocks,
-            &chunks,
-            &status_sorted,
-            weights_ref,
-            &x_std_sorted,
-            p,
-            &beta_std,
-            config.target_cause,
-            config.ties,
-            &mut ws,
-        )
-        .ok_or_else(|| CoxphError::InvalidParameter {
-            name: "init_beta".to_string(),
-            reason: "initial parameter vector produced non-finite pseudo-likelihood".to_string(),
-        })?
-    };
-
-    // 5. Newton-Raphson with optimistic full step + step-halving line search.
+    let mut ll_null = 0.0;
+    let mut ll = 0.0;
+    let mut score = vec![0.0; p];
+    let mut omega = Matrix::zeros(p, p);
     let mut iterations = 0usize;
     let mut converged = false;
     let mut ws_matches_beta = true;
     let mut last_delta = f64::INFINITY;
-    let mut candidate = vec![0.0; p];
+    let mut max_eta_std_final = f64::NEG_INFINITY;
 
-    for iter in 1..=config.max_iter {
-        iterations = iter;
-        let (delta, damping) = solve_spd_damped(&omega, &score, config.singular_tol)?;
+    let mut ll_etas_scratch: Vec<f64> = Vec::new();
+    let mut ll_r_scratch: Vec<f64> = Vec::new();
 
-        let mut alpha_step = 1.0;
-        for j in 0..p {
-            candidate[j] = beta_std[j] + delta[j];
+    let reduce_fg_abel = |shared_ref: &FgShared| -> Result<Option<(f64, Vec<f64>, Matrix)>> {
+        let mut ll_sum = NeumaierSum::new();
+        let mut pos_s1_acc = vec![NeumaierSum::new(); p];
+        let mut pos_acc = vec![NeumaierSum::new(); tri_len];
+        let mut neg_acc = vec![NeumaierSum::new(); tri_len];
+        for cid in 0..total_chunks {
+            if !shared_ref.chunk_ok[cid] {
+                return Ok(None);
+            }
+            ll_sum.add(shared_ref.chunk_ll[cid]);
+            let s_off = cid * p;
+            for j in 0..p {
+                pos_s1_acc[j].add(shared_ref.chunk_score[s_off + j]);
+            }
+            let o_off = cid * tri_len;
+            for k in 0..tri_len {
+                pos_acc[k].add(shared_ref.chunk_pos_omega[o_off + k]);
+                neg_acc[k].add(shared_ref.chunk_neg_omega[o_off + k]);
+            }
         }
-        let mut next_full = eval_fg_full(
-            &blocks,
-            &chunks,
-            &status_sorted,
-            weights_ref,
-            &x_std_sorted,
-            p,
-            &candidate,
-            config.target_cause,
-            config.ties,
-            &mut ws,
-        );
-        let mut accepted = match &next_full {
-            Some((next_ll, _, _)) => *next_ll >= ll - 1e-13 * (1.0 + ll.abs()),
-            None => false,
+        let ll_val = ll_sum.total();
+        if !ll_val.is_finite() {
+            return Ok(None);
+        }
+        let pos_vec: Vec<f64> = pos_acc.into_iter().map(NeumaierSum::total).collect();
+        let neg_vec: Vec<f64> = neg_acc.into_iter().map(NeumaierSum::total).collect();
+        if fg_has_cancellation(&pos_vec, &neg_vec, p) {
+            return Err(CoxphError::SingularMatrix {
+                context: "fg_abel_cancel".to_string(),
+                min_pivot: 0.0,
+            });
+        }
+        let sc_vec: Vec<f64> = total_prim_wx
+            .iter()
+            .zip(pos_s1_acc)
+            .map(|(&ev, ps)| ev - ps.total())
+            .collect();
+        let om_vec: Vec<f64> = pos_vec
+            .iter()
+            .zip(neg_vec.iter())
+            .map(|(&pv, &nv)| pv - nv)
+            .collect();
+        let mat = match Matrix::from_symmetric_upper(p, &om_vec) {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
         };
+        Ok(Some((ll_val, sc_vec, mat)))
+    };
 
-        if !accepted {
-            alpha_step = 0.5;
-            for _ in 1..=config.max_step_halvings {
-                for j in 0..p {
-                    candidate[j] = beta_std[j] + alpha_step * delta[j];
+    let reduce_fg_exact = |shared_ref: &FgShared| -> Option<(f64, Vec<f64>, Matrix)> {
+        let mut ll_sum = NeumaierSum::new();
+        let mut sc_acc = vec![NeumaierSum::new(); p];
+        let mut om_acc = vec![NeumaierSum::new(); tri_len];
+        for cid in 0..total_chunks {
+            if !shared_ref.chunk_ok[cid] {
+                return None;
+            }
+            ll_sum.add(shared_ref.chunk_ll[cid]);
+            let s_off = cid * p;
+            for j in 0..p {
+                sc_acc[j].add(shared_ref.chunk_score[s_off + j]);
+            }
+            let o_off = cid * tri_len;
+            for k in 0..tri_len {
+                om_acc[k].add(shared_ref.chunk_omega[o_off + k]);
+            }
+        }
+        let ll_val = ll_sum.total();
+        if !ll_val.is_finite() {
+            return None;
+        }
+        let sc_vec: Vec<f64> = sc_acc.into_iter().map(NeumaierSum::total).collect();
+        let om_vec: Vec<f64> = om_acc.into_iter().map(NeumaierSum::total).collect();
+        let mat = Matrix::from_symmetric_upper(p, &om_vec).ok()?;
+        Some((ll_val, sc_vec, mat))
+    };
+
+    let newton_result: Result<()> = if use_parallel {
+        let b_start = Barrier::new(total_chunks);
+        let b_end = Barrier::new(total_chunks);
+        let shared = Mutex::new(FgShared::new(total_chunks, p));
+
+        std::thread::scope(|scope| {
+            let mut cs_iter = chunk_states.iter_mut();
+            let cs0 = match cs_iter.next() {
+                Some(c) => c,
+                None => return Err(CoxphError::EmptyData),
+            };
+            let rest_cs: Vec<&mut FgChunkState> = cs_iter.collect();
+
+            for (offset, cs_w) in rest_cs.into_iter().enumerate() {
+                let cid = offset + 1;
+                let chunk = chunks[cid];
+                let blocks_ref = &blocks;
+                let st_ref = &status_sorted;
+                let x_ref = &x_std_sorted;
+                let b_start_ref = &b_start;
+                let b_end_ref = &b_end;
+                let shared_ref = &shared;
+                let target_cause = config.target_cause;
+                let ties = config.ties;
+                scope.spawn(move || loop {
+                    b_start_ref.wait();
+                    let cmd = {
+                        let g = shared_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        g.cmd
+                    };
+                    if matches!(cmd, FgCmd::Stop) {
+                        break;
+                    }
+                    run_fg_worker_cmd(
+                        cid,
+                        cmd,
+                        blocks_ref,
+                        chunk,
+                        st_ref,
+                        weights_ref,
+                        x_ref,
+                        p,
+                        target_cause,
+                        ties,
+                        shared_ref,
+                        cs_w,
+                    );
+                    b_end_ref.wait();
+                });
+            }
+
+            let chunk0 = chunks[0];
+            let dispatch = |cmd: FgCmd, cs0_ref: &mut FgChunkState| {
+                {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.cmd = cmd;
                 }
-                if let Some(next_ll) = eval_fg_ll_only(
+                b_start.wait();
+                run_fg_worker_cmd(
+                    0,
+                    cmd,
                     &blocks,
+                    chunk0,
                     &status_sorted,
                     weights_ref,
                     &x_std_sorted,
                     p,
-                    &candidate,
                     config.target_cause,
                     config.ties,
-                    &mut ws,
-                ) {
-                    if next_ll >= ll - 1e-13 * (1.0 + ll.abs()) {
-                        next_full = eval_fg_full(
-                            &blocks,
-                            &chunks,
-                            &status_sorted,
-                            weights_ref,
-                            &x_std_sorted,
-                            p,
-                            &candidate,
-                            config.target_cause,
-                            config.ties,
-                            &mut ws,
-                        );
-                        accepted = next_full.is_some();
+                    &shared,
+                    cs0_ref,
+                );
+                b_end.wait();
+            };
+
+            let eval_full_pool = |beta_cand: &[f64],
+                                  cs0_ref: &mut FgChunkState|
+             -> Option<(f64, Vec<f64>, Matrix)> {
+                {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    g.beta.copy_from_slice(beta_cand);
+                }
+                dispatch(FgCmd::Phase1, cs0_ref);
+                let p1_ok = {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut m_eta = f64::NEG_INFINITY;
+                    let mut ok = true;
+                    for cid in 0..total_chunks {
+                        if !g.chunk_ok[cid] {
+                            ok = false;
+                            break;
+                        }
+                        if g.chunk_max_eta[cid] > m_eta {
+                            m_eta = g.chunk_max_eta[cid];
+                        }
+                    }
+                    g.max_eta = m_eta;
+                    ok
+                };
+                if !p1_ok {
+                    return None;
+                }
+
+                if use_buckets {
+                    dispatch(FgCmd::Phase2, cs0_ref);
+                    {
+                        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut pref_c0 = NeumaierSum::new();
+                        let mut pref_c1 = vec![NeumaierSum::new(); p];
+                        for cid in 0..total_chunks {
+                            g.init_comp_s0[cid] = pref_c0.total();
+                            let off1 = cid * p;
+                            for j in 0..p {
+                                g.init_comp_s1[off1 + j] = pref_c1[j].total();
+                                pref_c1[j].add(g.chunk_comp_s1[off1 + j]);
+                                pref_c1[j].add(g.spill_comp1[off1 + j]);
+                            }
+                            pref_c0.add(g.chunk_comp_s0[cid]);
+                            pref_c0.add(g.spill_comp0[cid]);
+                        }
+
+                        let mut suff_a0 = NeumaierSum::new();
+                        let mut suff_a1 = vec![NeumaierSum::new(); p];
+                        for cid in (0..total_chunks).rev() {
+                            g.init_act_s0[cid] = suff_a0.total();
+                            let off1 = cid * p;
+                            for j in 0..p {
+                                g.init_act_s1[off1 + j] = suff_a1[j].total();
+                                suff_a1[j].add(g.chunk_act_s1[off1 + j]);
+                            }
+                            suff_a0.add(g.chunk_act_s0[cid]);
+                        }
+                    }
+
+                    dispatch(FgCmd::Phase2b, cs0_ref);
+                    let p2b_ok = {
+                        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut ok = true;
+                        let mut pref_h_act = NeumaierSum::new();
+                        for cid in 0..total_chunks {
+                            if !g.chunk_ok[cid] {
+                                ok = false;
+                                break;
+                            }
+                            g.init_h_act[cid] = pref_h_act.total();
+                            pref_h_act.add(g.chunk_h_act[cid]);
+                        }
+                        if ok {
+                            let mut suff_h_comp = NeumaierSum::new();
+                            for cid in (0..total_chunks).rev() {
+                                g.init_h_comp[cid] = suff_h_comp.total();
+                                suff_h_comp.add(g.chunk_h_comp[cid]);
+                            }
+                        }
+                        ok
+                    };
+                    if !p2b_ok {
+                        return None;
+                    }
+
+                    dispatch(FgCmd::Phase3, cs0_ref);
+                    let res = {
+                        let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        reduce_fg_abel(&g)
+                    };
+                    match res {
+                        Ok(opt) => opt,
+                        Err(_) => {
+                            dispatch(FgCmd::ExactPhase2, cs0_ref);
+                            {
+                                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut pref_c0 = NeumaierSum::new();
+                                let mut pref_c1 = vec![NeumaierSum::new(); p];
+                                let mut pref_c2 = vec![NeumaierSum::new(); tri_len];
+                                for cid in 0..total_chunks {
+                                    g.init_comp_s0[cid] = pref_c0.total();
+                                    let off1 = cid * p;
+                                    for j in 0..p {
+                                        g.init_comp_s1[off1 + j] = pref_c1[j].total();
+                                        pref_c1[j].add(g.chunk_comp_s1[off1 + j]);
+                                        pref_c1[j].add(g.spill_comp1[off1 + j]);
+                                    }
+                                    let off2 = cid * tri_len;
+                                    for k in 0..tri_len {
+                                        g.init_comp_s2[off2 + k] = pref_c2[k].total();
+                                        pref_c2[k].add(g.chunk_comp_s2[off2 + k]);
+                                        pref_c2[k].add(g.spill_comp2[off2 + k]);
+                                    }
+                                    pref_c0.add(g.chunk_comp_s0[cid]);
+                                    pref_c0.add(g.spill_comp0[cid]);
+                                }
+                                let mut suff_a0 = NeumaierSum::new();
+                                let mut suff_a1 = vec![NeumaierSum::new(); p];
+                                let mut suff_a2 = vec![NeumaierSum::new(); tri_len];
+                                for cid in (0..total_chunks).rev() {
+                                    g.init_act_s0[cid] = suff_a0.total();
+                                    let off1 = cid * p;
+                                    for j in 0..p {
+                                        g.init_act_s1[off1 + j] = suff_a1[j].total();
+                                        suff_a1[j].add(g.chunk_act_s1[off1 + j]);
+                                    }
+                                    let off2 = cid * tri_len;
+                                    for k in 0..tri_len {
+                                        g.init_act_s2[off2 + k] = suff_a2[k].total();
+                                        suff_a2[k].add(g.chunk_act_s2[off2 + k]);
+                                    }
+                                    suff_a0.add(g.chunk_act_s0[cid]);
+                                }
+                            }
+                            dispatch(FgCmd::ExactPhase3, cs0_ref);
+                            let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            reduce_fg_exact(&g)
+                        }
+                    }
+                } else {
+                    dispatch(FgCmd::ExactPhase2, cs0_ref);
+                    {
+                        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut pref_c0 = NeumaierSum::new();
+                        let mut pref_c1 = vec![NeumaierSum::new(); p];
+                        let mut pref_c2 = vec![NeumaierSum::new(); tri_len];
+                        for cid in 0..total_chunks {
+                            g.init_comp_s0[cid] = pref_c0.total();
+                            let off1 = cid * p;
+                            for j in 0..p {
+                                g.init_comp_s1[off1 + j] = pref_c1[j].total();
+                                pref_c1[j].add(g.chunk_comp_s1[off1 + j]);
+                                pref_c1[j].add(g.spill_comp1[off1 + j]);
+                            }
+                            let off2 = cid * tri_len;
+                            for k in 0..tri_len {
+                                g.init_comp_s2[off2 + k] = pref_c2[k].total();
+                                pref_c2[k].add(g.chunk_comp_s2[off2 + k]);
+                                pref_c2[k].add(g.spill_comp2[off2 + k]);
+                            }
+                            pref_c0.add(g.chunk_comp_s0[cid]);
+                            pref_c0.add(g.spill_comp0[cid]);
+                        }
+                        let mut suff_a0 = NeumaierSum::new();
+                        let mut suff_a1 = vec![NeumaierSum::new(); p];
+                        let mut suff_a2 = vec![NeumaierSum::new(); tri_len];
+                        for cid in (0..total_chunks).rev() {
+                            g.init_act_s0[cid] = suff_a0.total();
+                            let off1 = cid * p;
+                            for j in 0..p {
+                                g.init_act_s1[off1 + j] = suff_a1[j].total();
+                                suff_a1[j].add(g.chunk_act_s1[off1 + j]);
+                            }
+                            let off2 = cid * tri_len;
+                            for k in 0..tri_len {
+                                g.init_act_s2[off2 + k] = suff_a2[k].total();
+                                suff_a2[k].add(g.chunk_act_s2[off2 + k]);
+                            }
+                            suff_a0.add(g.chunk_act_s0[cid]);
+                        }
+                    }
+                    dispatch(FgCmd::ExactPhase3, cs0_ref);
+                    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    reduce_fg_exact(&g)
+                }
+            };
+
+            let run_res: Result<()> = (|| {
+                let (ln0, sc0, om0) =
+                    eval_full_pool(&zero_beta, cs0).ok_or_else(|| CoxphError::SingularMatrix {
+                        context: "fit_fine_gray (null evaluation)".to_string(),
+                        min_pivot: 0.0,
+                    })?;
+                let _ = solve_spd_or_pivoted(&om0, &sc0, config.singular_tol)?;
+                ll_null = ln0;
+
+                if config.init_beta.is_none() {
+                    ll = ln0;
+                    score = sc0;
+                    omega = om0;
+                } else {
+                    let (li, si, oi) = eval_full_pool(&beta_std, cs0).ok_or_else(|| {
+                        CoxphError::InvalidParameter {
+                            name: "init_beta".to_string(),
+                            reason:
+                                "initial parameter vector produced non-finite pseudo-likelihood"
+                                    .to_string(),
+                        }
+                    })?;
+                    ll = li;
+                    score = si;
+                    omega = oi;
+                }
+
+                let mut candidate = vec![0.0; p];
+                for iter in 1..=config.max_iter {
+                    iterations = iter;
+                    let (delta, damping) = solve_spd_damped(&omega, &score, config.singular_tol)?;
+
+                    let mut alpha_step = 1.0;
+                    for j in 0..p {
+                        candidate[j] = beta_std[j] + delta[j];
+                    }
+                    let mut next_full = eval_full_pool(&candidate, cs0);
+                    let mut accepted = match &next_full {
+                        Some((next_ll, _, _)) => *next_ll >= ll - 1e-13 * (1.0 + ll.abs()),
+                        None => false,
+                    };
+
+                    if !accepted {
+                        if ll_etas_scratch.is_empty() {
+                            ll_etas_scratch.resize(n, 0.0);
+                            ll_r_scratch.resize(n, 0.0);
+                        }
+                        alpha_step = 0.5;
+                        for _ in 1..=config.max_step_halvings {
+                            for j in 0..p {
+                                candidate[j] = beta_std[j] + alpha_step * delta[j];
+                            }
+                            if let Some(next_ll) = eval_fg_ll_only(
+                                &blocks,
+                                &status_sorted,
+                                weights_ref,
+                                &x_std_sorted,
+                                p,
+                                &candidate,
+                                config.target_cause,
+                                config.ties,
+                                m_primary,
+                                &mut ll_etas_scratch,
+                                &mut ll_r_scratch,
+                            ) {
+                                if next_ll >= ll - 1e-13 * (1.0 + ll.abs()) {
+                                    next_full = eval_full_pool(&candidate, cs0);
+                                    accepted = next_full.is_some();
+                                    break;
+                                }
+                            }
+                            alpha_step *= 0.5;
+                        }
+                    }
+
+                    if !accepted {
+                        let max_grad_std = score.iter().map(|&g| g.abs()).fold(0.0_f64, f64::max);
+                        if max_grad_std <= config.grad_tol {
+                            converged = true;
+                            ws_matches_beta = false;
+                            break;
+                        }
+                        return Err(CoxphError::ConvergenceFailed {
+                            method: "fit_fine_gray".to_string(),
+                            iterations,
+                            last_delta,
+                        });
+                    }
+
+                    let Some((new_ll, new_score, new_omega)) = next_full else {
+                        return Err(CoxphError::ConvergenceFailed {
+                            method: "fit_fine_gray".to_string(),
+                            iterations,
+                            last_delta,
+                        });
+                    };
+
+                    let rel_ll = (new_ll - ll).abs() / (1.0 + new_ll.abs().max(ll.abs()));
+                    let max_step_rel_orig = delta
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &d)| {
+                            let step_o = (alpha_step * d / scales[j]).abs();
+                            let beta_o = (candidate[j] / scales[j]).abs();
+                            step_o / (1.0 + beta_o)
+                        })
+                        .fold(0.0_f64, f64::max);
+                    let max_step_std = delta
+                        .iter()
+                        .map(|&d| (alpha_step * d).abs())
+                        .fold(0.0_f64, f64::max);
+                    let max_grad_std = new_score.iter().map(|&g| g.abs()).fold(0.0_f64, f64::max);
+
+                    beta_std.copy_from_slice(&candidate);
+                    ll = new_ll;
+                    score = new_score;
+                    omega = new_omega;
+                    last_delta = rel_ll.max(max_step_rel_orig).max(max_step_std);
+
+                    if (rel_ll <= config.rel_tol
+                        && max_step_rel_orig <= config.beta_tol
+                        && max_step_std <= config.beta_tol
+                        && max_grad_std <= config.grad_tol)
+                        || (alpha_step == 1.0
+                            && damping == 0.0
+                            && rel_ll <= 1e-14
+                            && max_step_rel_orig <= 1e-13
+                            && max_step_std <= 1e-13)
+                    {
+                        converged = true;
                         break;
                     }
                 }
-                alpha_step *= 0.5;
-            }
-        }
+                if !converged {
+                    return Err(CoxphError::ConvergenceFailed {
+                        method: "fit_fine_gray".to_string(),
+                        iterations,
+                        last_delta,
+                    });
+                }
+                let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                max_eta_std_final = g.max_eta;
+                Ok(())
+            })();
 
-        if !accepted {
-            let max_grad_std = score.iter().map(|&g| g.abs()).fold(0.0_f64, f64::max);
-            if max_grad_std <= config.grad_tol {
-                converged = true;
-                ws_matches_beta = false;
-                break;
+            {
+                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.cmd = FgCmd::Stop;
             }
-            return Err(CoxphError::ConvergenceFailed {
-                method: "fit_fine_gray".to_string(),
-                iterations,
-                last_delta,
-            });
-        }
+            b_start.wait();
+            run_res
+        })
+    } else {
+        // Single-chunk serial path using the same 1-pass bucket cache (reads x_std_sorted once per iter).
+        let chunk0 = chunks[0];
+        let cs0 = &mut chunk_states[0];
+        cs0.init_comp_s0 = 0.0;
+        cs0.init_comp_s1.fill(0.0);
+        cs0.init_comp_s2.fill(0.0);
+        cs0.init_act_s0 = 0.0;
+        cs0.init_act_s1.fill(0.0);
+        cs0.init_act_s2.fill(0.0);
 
-        let Some((new_ll, new_score, new_omega)) = next_full else {
-            return Err(CoxphError::ConvergenceFailed {
-                method: "fit_fine_gray".to_string(),
-                iterations,
-                last_delta,
-            });
+        let mut eval_full_serial = |beta_cand: &[f64]| -> Option<(f64, Vec<f64>, Matrix)> {
+            let mut m_eta = f64::NEG_INFINITY;
+            for (i, slot) in cs0.etas.iter_mut().enumerate() {
+                let eta = dot_unrolled4(&x_std_sorted[i * p..(i + 1) * p], beta_cand);
+                if !eta.is_finite() {
+                    return None;
+                }
+                if eta > m_eta {
+                    m_eta = eta;
+                }
+                *slot = eta;
+            }
+            cs0.max_eta = m_eta;
+            max_eta_std_final = m_eta;
+            fg_phase2_buckets(
+                &blocks,
+                chunk0,
+                &status_sorted,
+                weights_ref,
+                &x_std_sorted,
+                m_eta,
+                p,
+                config.target_cause,
+                config.ties,
+                cs0,
+            );
+            if cs0.buckets.is_some() {
+                let _ = fg_phase2b_abel_scalars(p, config.ties, cs0)?;
+                if !fg_phase3_abel_pos(
+                    &blocks,
+                    chunk0,
+                    &status_sorted,
+                    &x_std_sorted,
+                    p,
+                    config.target_cause,
+                    0.0,
+                    0.0,
+                    cs0,
+                ) {
+                    return None;
+                }
+                if fg_has_cancellation(&cs0.pos_omega_out, &cs0.neg_omega_out, p) {
+                    let pm_cnt = chunk0.pm_end - chunk0.pm_start;
+                    if cs0.comp_s0_fb.len() < pm_cnt {
+                        cs0.comp_s0_fb.resize(pm_cnt, 0.0);
+                        cs0.comp_s1_fb.resize(pm_cnt * p, 0.0);
+                        cs0.comp_s2_fb.resize(pm_cnt * tri_len, 0.0);
+                    }
+                    if !eval_fg_chunk_fallback(
+                        &blocks,
+                        chunk0,
+                        &status_sorted,
+                        weights_ref,
+                        &x_std_sorted,
+                        m_eta,
+                        p,
+                        config.target_cause,
+                        config.ties,
+                        cs0,
+                    ) {
+                        return None;
+                    }
+                    let mat = Matrix::from_symmetric_upper(p, &cs0.omega_out).ok()?;
+                    return Some((cs0.ll_out, cs0.score_out.clone(), mat));
+                }
+                let sc_vec: Vec<f64> = total_prim_wx
+                    .iter()
+                    .zip(cs0.score_out.iter())
+                    .map(|(&ev, &ps)| ev - ps)
+                    .collect();
+                let mat = Matrix::from_symmetric_upper(p, &cs0.omega_out).ok()?;
+                Some((cs0.ll_out, sc_vec, mat))
+            } else {
+                if !eval_fg_chunk_fallback(
+                    &blocks,
+                    chunk0,
+                    &status_sorted,
+                    weights_ref,
+                    &x_std_sorted,
+                    m_eta,
+                    p,
+                    config.target_cause,
+                    config.ties,
+                    cs0,
+                ) {
+                    return None;
+                }
+                let mat = Matrix::from_symmetric_upper(p, &cs0.omega_out).ok()?;
+                Some((cs0.ll_out, cs0.score_out.clone(), mat))
+            }
         };
 
-        let rel_ll = (new_ll - ll).abs() / (1.0 + new_ll.abs().max(ll.abs()));
-        let max_step_rel_orig = delta
-            .iter()
-            .enumerate()
-            .map(|(j, &d)| {
-                let step_o = (alpha_step * d / scales[j]).abs();
-                let beta_o = (candidate[j] / scales[j]).abs();
-                step_o / (1.0 + beta_o)
-            })
-            .fold(0.0_f64, f64::max);
-        let max_step_std = delta
-            .iter()
-            .map(|&d| (alpha_step * d).abs())
-            .fold(0.0_f64, f64::max);
-        let max_grad_std = new_score.iter().map(|&g| g.abs()).fold(0.0_f64, f64::max);
+        let (ln0, sc0, om0) =
+            eval_full_serial(&zero_beta).ok_or_else(|| CoxphError::SingularMatrix {
+                context: "fit_fine_gray (null evaluation)".to_string(),
+                min_pivot: 0.0,
+            })?;
+        let _ = solve_spd_or_pivoted(&om0, &sc0, config.singular_tol)?;
+        ll_null = ln0;
 
-        beta_std.copy_from_slice(&candidate);
-        ll = new_ll;
-        score = new_score;
-        omega = new_omega;
-        last_delta = rel_ll.max(max_step_rel_orig).max(max_step_std);
-
-        if (rel_ll <= config.rel_tol
-            && max_step_rel_orig <= config.beta_tol
-            && max_step_std <= config.beta_tol
-            && max_grad_std <= config.grad_tol)
-            || (alpha_step == 1.0
-                && damping == 0.0
-                && rel_ll <= 1e-14
-                && max_step_rel_orig <= 1e-13
-                && max_step_std <= 1e-13)
-        {
-            converged = true;
-            break;
+        if config.init_beta.is_none() {
+            ll = ln0;
+            score = sc0;
+            omega = om0;
+        } else {
+            let (li, si, oi) =
+                eval_full_serial(&beta_std).ok_or_else(|| CoxphError::InvalidParameter {
+                    name: "init_beta".to_string(),
+                    reason: "initial parameter vector produced non-finite pseudo-likelihood"
+                        .to_string(),
+                })?;
+            ll = li;
+            score = si;
+            omega = oi;
         }
-    }
 
-    if !converged {
-        return Err(CoxphError::ConvergenceFailed {
-            method: "fit_fine_gray".to_string(),
-            iterations,
-            last_delta,
-        });
-    }
+        let mut candidate = vec![0.0; p];
+        for iter in 1..=config.max_iter {
+            iterations = iter;
+            let (delta, damping) = solve_spd_damped(&omega, &score, config.singular_tol)?;
+
+            let mut alpha_step = 1.0;
+            for j in 0..p {
+                candidate[j] = beta_std[j] + delta[j];
+            }
+            let mut next_full = eval_full_serial(&candidate);
+            let mut accepted = match &next_full {
+                Some((next_ll, _, _)) => *next_ll >= ll - 1e-13 * (1.0 + ll.abs()),
+                None => false,
+            };
+
+            if !accepted {
+                if ll_etas_scratch.is_empty() {
+                    ll_etas_scratch.resize(n, 0.0);
+                    ll_r_scratch.resize(n, 0.0);
+                }
+                alpha_step = 0.5;
+                for _ in 1..=config.max_step_halvings {
+                    for j in 0..p {
+                        candidate[j] = beta_std[j] + alpha_step * delta[j];
+                    }
+                    if let Some(next_ll) = eval_fg_ll_only(
+                        &blocks,
+                        &status_sorted,
+                        weights_ref,
+                        &x_std_sorted,
+                        p,
+                        &candidate,
+                        config.target_cause,
+                        config.ties,
+                        m_primary,
+                        &mut ll_etas_scratch,
+                        &mut ll_r_scratch,
+                    ) {
+                        if next_ll >= ll - 1e-13 * (1.0 + ll.abs()) {
+                            next_full = eval_full_serial(&candidate);
+                            accepted = next_full.is_some();
+                            break;
+                        }
+                    }
+                    alpha_step *= 0.5;
+                }
+            }
+
+            if !accepted {
+                let max_grad_std = score.iter().map(|&g| g.abs()).fold(0.0_f64, f64::max);
+                if max_grad_std <= config.grad_tol {
+                    converged = true;
+                    ws_matches_beta = false;
+                    break;
+                }
+                return Err(CoxphError::ConvergenceFailed {
+                    method: "fit_fine_gray".to_string(),
+                    iterations,
+                    last_delta,
+                });
+            }
+
+            let Some((new_ll, new_score, new_omega)) = next_full else {
+                return Err(CoxphError::ConvergenceFailed {
+                    method: "fit_fine_gray".to_string(),
+                    iterations,
+                    last_delta,
+                });
+            };
+
+            let rel_ll = (new_ll - ll).abs() / (1.0 + new_ll.abs().max(ll.abs()));
+            let max_step_rel_orig = delta
+                .iter()
+                .enumerate()
+                .map(|(j, &d)| {
+                    let step_o = (alpha_step * d / scales[j]).abs();
+                    let beta_o = (candidate[j] / scales[j]).abs();
+                    step_o / (1.0 + beta_o)
+                })
+                .fold(0.0_f64, f64::max);
+            let max_step_std = delta
+                .iter()
+                .map(|&d| (alpha_step * d).abs())
+                .fold(0.0_f64, f64::max);
+            let max_grad_std = new_score.iter().map(|&g| g.abs()).fold(0.0_f64, f64::max);
+
+            beta_std.copy_from_slice(&candidate);
+            ll = new_ll;
+            score = new_score;
+            omega = new_omega;
+            last_delta = rel_ll.max(max_step_rel_orig).max(max_step_std);
+
+            if (rel_ll <= config.rel_tol
+                && max_step_rel_orig <= config.beta_tol
+                && max_step_std <= config.beta_tol
+                && max_grad_std <= config.grad_tol)
+                || (alpha_step == 1.0
+                    && damping == 0.0
+                    && rel_ll <= 1e-14
+                    && max_step_rel_orig <= 1e-13
+                    && max_step_std <= 1e-13)
+            {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(CoxphError::ConvergenceFailed {
+                method: "fit_fine_gray".to_string(),
+                iterations,
+                last_delta,
+            });
+        }
+        Ok(())
+    };
+    newton_result?;
 
     // 6. Map coefficients and naive inverse information back to original covariate scale.
     let naive_cov_std = invert_symmetric(&omega, config.singular_tol)?;
@@ -1840,36 +3393,36 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
         .map(|j| naive_covariance.get(j, j).unwrap_or(0.0).max(0.0).sqrt())
         .collect();
 
-    // 7. Compute Fine-Gray sandwich covariance in standardized coordinates (eliminating
-    //    both the N*p unstandardization pass and catastrophic cancellation on large-mean
-    //    predictors), then map back via D^{-1} V_std D^{-1}.
+    // 7. Reassemble converged r_weighted vector from chunks without recomputing exp().
+    let mut r_weighted_all = Vec::with_capacity(n);
     let max_eta_orig = if ws_matches_beta {
-        ws.max_eta + dot_unrolled4(&std_x.means, &coefficients)
+        for cs in &chunk_states {
+            r_weighted_all.extend_from_slice(&cs.r_vals);
+        }
+        max_eta_std_final + dot_unrolled4(&means, &coefficients)
     } else {
+        let mut etas_tmp = vec![0.0; n];
         let mut max_eta_std = f64::NEG_INFINITY;
-        for i in 0..n {
-            let row = &x_std_sorted[i * p..(i + 1) * p];
-            let eta = dot_unrolled4(row, &beta_std);
+        for (i, slot) in etas_tmp.iter_mut().enumerate() {
+            let eta = dot_unrolled4(&x_std_sorted[i * p..(i + 1) * p], &beta_std);
             if eta > max_eta_std {
                 max_eta_std = eta;
             }
-            ws.etas[i] = eta;
+            *slot = eta;
         }
         match weights_ref {
-            Some(weights) => {
-                for ((r_slot, &eta), &w) in
-                    ws.r_vals.iter_mut().zip(ws.etas.iter()).zip(weights.iter())
-                {
-                    *r_slot = w * (eta - max_eta_std).exp();
+            Some(ws) => {
+                for (&eta, &w) in etas_tmp.iter().zip(ws.iter()) {
+                    r_weighted_all.push(w * (eta - max_eta_std).exp());
                 }
             }
             None => {
-                for (r_slot, &eta) in ws.r_vals.iter_mut().zip(ws.etas.iter()) {
-                    *r_slot = (eta - max_eta_std).exp();
+                for &eta in &etas_tmp {
+                    r_weighted_all.push((eta - max_eta_std).exp());
                 }
             }
         }
-        max_eta_std + dot_unrolled4(&std_x.means, &coefficients)
+        max_eta_std + dot_unrolled4(&means, &coefficients)
     };
 
     let (covariance_std, baseline_times, baseline_cum_subhazard) = compute_variance_and_baseline(
@@ -1879,8 +3432,9 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
         weights_ref,
         &x_std_sorted,
         p,
+        m_primary,
         max_eta_orig,
-        &ws.r_vals,
+        &r_weighted_all,
         &naive_cov_std,
         &g_km.times,
         &g_km.n_risk,
@@ -1920,7 +3474,6 @@ pub fn fit_fine_gray(data: &CompetingRisksData, config: &FineGrayConfig) -> Resu
         p_values.push(normal_two_sided_p(z));
     }
 
-    // Scale-invariant global Wald statistic computed in standardized coordinates.
     let v_inv_b = solve_spd_or_pivoted(&covariance_std, &beta_std, config.singular_tol)?;
     let wald_stat = dot_unrolled4(&beta_std, &v_inv_b).max(0.0);
     let wald_test = ChiSquareTest {

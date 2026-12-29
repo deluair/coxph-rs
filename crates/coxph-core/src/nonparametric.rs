@@ -148,17 +148,22 @@ impl AalenJohansenCif {
     }
 }
 
-fn suffix_weights(order: &[usize], weights: Option<&[f64]>) -> Vec<f64> {
-    let n = order.len();
+fn suffix_weights(weights_sorted: &[f64]) -> Vec<f64> {
+    let n = weights_sorted.len();
     let mut suffix = vec![0.0; n];
     let mut acc = NeumaierSum::new();
     for pos in (0..n).rev() {
-        let idx = order[pos];
-        let w = weights.map_or(1.0, |ws| ws[idx]);
-        acc.add(w);
+        acc.add(weights_sorted[pos]);
         suffix[pos] = acc.total();
     }
     suffix
+}
+
+#[derive(Clone, Copy)]
+struct KmSortItem {
+    time: f64,
+    event: bool,
+    idx: usize,
 }
 
 /// Computes the Kaplan-Meier survival curve with Greenwood variance ($O(N \log N)$).
@@ -174,17 +179,21 @@ pub fn kaplan_meier(data: &SurvivalData, config: &NonparametricConfig) -> Result
     let n = data.n_obs();
     let z = normal_quantile(1.0 - 0.5 * config.alpha)?;
 
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&a, &b| {
-        data.times[a]
-            .total_cmp(&data.times[b])
-            .then_with(|| data.events[b].cmp(&data.events[a]))
-            .then_with(|| a.cmp(&b))
+    let weights = data.weights.as_deref();
+    let mut items: Vec<KmSortItem> = Vec::with_capacity(n);
+    for (idx, (&time, &event)) in data.times.iter().zip(data.events.iter()).enumerate() {
+        items.push(KmSortItem { time, event, idx });
+    }
+    items.sort_unstable_by(|a, b| {
+        a.time
+            .total_cmp(&b.time)
+            .then_with(|| b.event.cmp(&a.event))
+            .then_with(|| a.idx.cmp(&b.idx))
     });
 
-    let max_time = data.times[order[n - 1]];
-    let weights = data.weights.as_deref();
-    let risk_at = weights.map(|_| suffix_weights(&order, weights));
+    let max_time = items[n - 1].time;
+    let weights_sorted = weights.map(|ws| items.iter().map(|it| ws[it.idx]).collect::<Vec<f64>>());
+    let risk_at = weights_sorted.as_deref().map(suffix_weights);
 
     let mut times = Vec::new();
     let mut n_risk = Vec::new();
@@ -203,7 +212,7 @@ pub fn kaplan_meier(data: &SurvivalData, config: &NonparametricConfig) -> Result
 
     let mut i = 0;
     while i < n {
-        let t = data.times[order[i]];
+        let t = items[i].time;
         let y_t = match &risk_at {
             Some(r) => r[i],
             None => (n - i) as f64,
@@ -212,16 +221,30 @@ pub fn kaplan_meier(data: &SurvivalData, config: &NonparametricConfig) -> Result
         let mut c_t = NeumaierSum::new();
 
         let mut j = i;
-        while j < n && data.times[order[j]] == t {
-            let idx = order[j];
-            let w = weights.map_or(1.0, |ws| ws[idx]);
-            if data.events[idx] {
-                d_t.add(w);
-                n_events_total += 1;
-            } else {
-                c_t.add(w);
+        if let Some(ws) = weights_sorted.as_deref() {
+            while j < n && items[j].time == t {
+                let w = ws[j];
+                if items[j].event {
+                    d_t.add(w);
+                    n_events_total += 1;
+                } else {
+                    c_t.add(w);
+                }
+                j += 1;
             }
-            j += 1;
+        } else {
+            let mut d_cnt = 0usize;
+            while j < n && items[j].time == t && items[j].event {
+                d_cnt += 1;
+                j += 1;
+            }
+            let c_start = j;
+            while j < n && items[j].time == t {
+                j += 1;
+            }
+            n_events_total += d_cnt;
+            d_t.add(d_cnt as f64);
+            c_t.add((j - c_start) as f64);
         }
 
         let d_val = d_t.total();
@@ -306,16 +329,19 @@ pub fn nelson_aalen(data: &SurvivalData) -> Result<NelsonAalenCurve> {
     data.validate()?;
     let n = data.n_obs();
 
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&a, &b| {
-        data.times[a]
-            .total_cmp(&data.times[b])
-            .then_with(|| data.events[b].cmp(&data.events[a]))
-            .then_with(|| a.cmp(&b))
-    });
-
     let weights = data.weights.as_deref();
-    let risk_at = weights.map(|_| suffix_weights(&order, weights));
+    let mut items: Vec<KmSortItem> = Vec::with_capacity(n);
+    for (idx, (&time, &event)) in data.times.iter().zip(data.events.iter()).enumerate() {
+        items.push(KmSortItem { time, event, idx });
+    }
+    items.sort_unstable_by(|a, b| {
+        a.time
+            .total_cmp(&b.time)
+            .then_with(|| b.event.cmp(&a.event))
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
+    let weights_sorted = weights.map(|ws| items.iter().map(|it| ws[it.idx]).collect::<Vec<f64>>());
+    let risk_at = weights_sorted.as_deref().map(suffix_weights);
 
     let mut times = Vec::new();
     let mut n_risk = Vec::new();
@@ -329,7 +355,7 @@ pub fn nelson_aalen(data: &SurvivalData) -> Result<NelsonAalenCurve> {
 
     let mut i = 0;
     while i < n {
-        let t = data.times[order[i]];
+        let t = items[i].time;
         let y_t = match &risk_at {
             Some(r) => r[i],
             None => (n - i) as f64,
@@ -337,13 +363,23 @@ pub fn nelson_aalen(data: &SurvivalData) -> Result<NelsonAalenCurve> {
         let mut d_t = NeumaierSum::new();
 
         let mut j = i;
-        while j < n && data.times[order[j]] == t {
-            let idx = order[j];
-            if data.events[idx] {
-                let w = weights.map_or(1.0, |ws| ws[idx]);
-                d_t.add(w);
+        if let Some(ws) = weights_sorted.as_deref() {
+            while j < n && items[j].time == t {
+                if items[j].event {
+                    d_t.add(ws[j]);
+                }
+                j += 1;
             }
-            j += 1;
+        } else {
+            let mut d_cnt = 0usize;
+            while j < n && items[j].time == t && items[j].event {
+                d_cnt += 1;
+                j += 1;
+            }
+            while j < n && items[j].time == t {
+                j += 1;
+            }
+            d_t.add(d_cnt as f64);
         }
 
         let d_val = d_t.total();
@@ -395,16 +431,25 @@ pub fn aalen_johansen_cif(
     let n = data.n_obs();
     let z = normal_quantile(1.0 - 0.5 * alpha)?;
 
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&a, &b| {
-        data.times[a]
-            .total_cmp(&data.times[b])
-            .then_with(|| (data.status[b] > 0).cmp(&(data.status[a] > 0)))
-            .then_with(|| a.cmp(&b))
-    });
-
+    #[derive(Clone, Copy)]
+    struct CrSortItem {
+        time: f64,
+        status: u8,
+        idx: usize,
+    }
     let weights = data.weights.as_deref();
-    let risk_at = weights.map(|_| suffix_weights(&order, weights));
+    let mut items: Vec<CrSortItem> = Vec::with_capacity(n);
+    for (idx, (&time, &status)) in data.times.iter().zip(data.status.iter()).enumerate() {
+        items.push(CrSortItem { time, status, idx });
+    }
+    items.sort_unstable_by(|a, b| {
+        a.time
+            .total_cmp(&b.time)
+            .then_with(|| (b.status > 0).cmp(&(a.status > 0)))
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
+    let weights_sorted = weights.map(|ws| items.iter().map(|it| ws[it.idx]).collect::<Vec<f64>>());
+    let risk_at = weights_sorted.as_deref().map(suffix_weights);
 
     let mut times = Vec::new();
     let mut n_risk = Vec::new();
@@ -431,7 +476,7 @@ pub fn aalen_johansen_cif(
 
     let mut i = 0;
     while i < n {
-        let t = data.times[order[i]];
+        let t = items[i].time;
         let y_t = match &risk_at {
             Some(r) => r[i],
             None => (n - i) as f64,
@@ -440,17 +485,33 @@ pub fn aalen_johansen_cif(
         let mut d_all = NeumaierSum::new();
 
         let mut j = i;
-        while j < n && data.times[order[j]] == t {
-            let idx = order[j];
-            let st = data.status[idx];
-            if st != 0 {
-                let w = weights.map_or(1.0, |ws| ws[idx]);
-                d_all.add(w);
-                if st == target_cause {
-                    d_cause.add(w);
+        if let Some(ws) = weights_sorted.as_deref() {
+            while j < n && items[j].time == t {
+                let st = items[j].status;
+                if st != 0 {
+                    let w = ws[j];
+                    d_all.add(w);
+                    if st == target_cause {
+                        d_cause.add(w);
+                    }
                 }
+                j += 1;
             }
-            j += 1;
+        } else {
+            let mut da_cnt = 0usize;
+            let mut dc_cnt = 0usize;
+            while j < n && items[j].time == t {
+                let st = items[j].status;
+                if st != 0 {
+                    da_cnt += 1;
+                    if st == target_cause {
+                        dc_cnt += 1;
+                    }
+                }
+                j += 1;
+            }
+            d_all.add(da_cnt as f64);
+            d_cause.add(dc_cnt as f64);
         }
 
         let d_all_val = d_all.total();

@@ -230,7 +230,7 @@ impl Matrix {
         Ok(out)
     }
 
-    /// Computes matrix-matrix product $C = A B$.
+    /// Computes matrix-matrix product $C = A B$ using L1-cache blocking for larger dimensions.
     pub fn matmul(&self, rhs: &Self) -> Result<Self> {
         if self.cols != rhs.rows {
             return Err(CoxphError::DimensionMismatch {
@@ -239,16 +239,49 @@ impl Matrix {
                 actual: rhs.rows,
             });
         }
-        let mut out = Self::zeros(self.rows, rhs.cols);
-        for i in 0..self.rows {
-            let a_row = &self.data[i * self.cols..(i + 1) * self.cols];
-            let c_row = &mut out.data[i * rhs.cols..(i + 1) * rhs.cols];
-            for (k, &a_ik) in a_row.iter().enumerate() {
-                if a_ik == 0.0 {
-                    continue;
+        let m = self.rows;
+        let k_dim = self.cols;
+        let n = rhs.cols;
+        let mut out = Self::zeros(m, n);
+        if m >= 32 || k_dim >= 32 || n >= 32 {
+            const TILE: usize = 32;
+            let mut ii = 0;
+            while ii < m {
+                let i_end = (ii + TILE).min(m);
+                let mut kk = 0;
+                while kk < k_dim {
+                    let k_end = (kk + TILE).min(k_dim);
+                    let mut jj = 0;
+                    while jj < n {
+                        let j_end = (jj + TILE).min(n);
+                        for i in ii..i_end {
+                            let c_slice = &mut out.data[i * n + jj..i * n + j_end];
+                            for k in kk..k_end {
+                                let a_ik = self.data[i * k_dim + k];
+                                if a_ik == 0.0 {
+                                    continue;
+                                }
+                                let b_slice = &rhs.data[k * n + jj..k * n + j_end];
+                                axpy_unrolled4(c_slice, a_ik, b_slice);
+                            }
+                        }
+                        jj = j_end;
+                    }
+                    kk = k_end;
                 }
-                let b_row = &rhs.data[k * rhs.cols..(k + 1) * rhs.cols];
-                axpy_unrolled4(c_row, a_ik, b_row);
+                ii = i_end;
+            }
+        } else {
+            for i in 0..m {
+                let a_row = &self.data[i * k_dim..(i + 1) * k_dim];
+                let c_row = &mut out.data[i * n..(i + 1) * n];
+                for (k, &a_ik) in a_row.iter().enumerate() {
+                    if a_ik == 0.0 {
+                        continue;
+                    }
+                    let b_row = &rhs.data[k * n..(k + 1) * n];
+                    axpy_unrolled4(c_row, a_ik, b_row);
+                }
             }
         }
         Ok(out)
@@ -348,6 +381,388 @@ pub fn add_outer_upper_unrolled4(dst_upper: &mut [f64], weight: f64, x: &[f64]) 
         axpy_unrolled4(&mut dst_upper[t_idx..t_idx + len], weight * x[j], &x[j..p]);
         t_idx += len;
     }
+}
+
+/// 4-row register-tiled symmetric rank-k update accumulating
+/// `s0 += sum_i w_i`, `s1 += sum_i w_i x_i`, and `s2_upper += sum_i w_i x_i x_i^T`
+/// over contiguous row-major `x_rows` (`weights.len() * p`) with zero heap allocations.
+///
+/// Reduces writes to `s2_upper` by 4x and breaks loop-carried dependency chains
+/// across consecutive rows for high IPC and SIMD auto-vectorization.
+#[inline]
+pub fn accum_batch_s0_s1_s2_upper(
+    x_rows: &[f64],
+    weights: &[f64],
+    p: usize,
+    s0_out: &mut f64,
+    s1_out: &mut [f64],
+    s2_upper_out: &mut [f64],
+) {
+    let nrows = weights.len();
+    if nrows == 0 || p == 0 {
+        return;
+    }
+    let mut acc0 = *s0_out;
+    let mut i = 0usize;
+    let full4 = nrows & !3;
+
+    while i < full4 {
+        let w0 = weights[i];
+        let w1 = weights[i + 1];
+        let w2 = weights[i + 2];
+        let w3 = weights[i + 3];
+        acc0 += (w0 + w1) + (w2 + w3);
+
+        let r0 = &x_rows[i * p..(i + 1) * p];
+        let r1 = &x_rows[(i + 1) * p..(i + 2) * p];
+        let r2 = &x_rows[(i + 2) * p..(i + 3) * p];
+        let r3 = &x_rows[(i + 3) * p..(i + 4) * p];
+
+        let mut t_idx = 0usize;
+        for j in 0..p {
+            let rx0 = w0 * r0[j];
+            let rx1 = w1 * r1[j];
+            let rx2 = w2 * r2[j];
+            let rx3 = w3 * r3[j];
+            s1_out[j] += (rx0 + rx1) + (rx2 + rx3);
+            let len = p - j;
+            let dst = &mut s2_upper_out[t_idx..t_idx + len];
+            let k0 = &r0[j..p];
+            let k1 = &r1[j..p];
+            let k2 = &r2[j..p];
+            let k3 = &r3[j..p];
+            let (d_ch, d_rem) = dst.as_chunks_mut::<4>();
+            let (c0, rem0) = k0.as_chunks::<4>();
+            let (c1, rem1) = k1.as_chunks::<4>();
+            let (c2, rem2) = k2.as_chunks::<4>();
+            let (c3, rem3) = k3.as_chunks::<4>();
+            for ((((dc, a0), a1), a2), a3) in d_ch
+                .iter_mut()
+                .zip(c0.iter())
+                .zip(c1.iter())
+                .zip(c2.iter())
+                .zip(c3.iter())
+            {
+                dc[0] += (rx0 * a0[0] + rx1 * a1[0]) + (rx2 * a2[0] + rx3 * a3[0]);
+                dc[1] += (rx0 * a0[1] + rx1 * a1[1]) + (rx2 * a2[1] + rx3 * a3[1]);
+                dc[2] += (rx0 * a0[2] + rx1 * a1[2]) + (rx2 * a2[2] + rx3 * a3[2]);
+                dc[3] += (rx0 * a0[3] + rx1 * a1[3]) + (rx2 * a2[3] + rx3 * a3[3]);
+            }
+            for ((((dv, &a0), &a1), &a2), &a3) in d_rem
+                .iter_mut()
+                .zip(rem0.iter())
+                .zip(rem1.iter())
+                .zip(rem2.iter())
+                .zip(rem3.iter())
+            {
+                *dv += (rx0 * a0 + rx1 * a1) + (rx2 * a2 + rx3 * a3);
+            }
+            t_idx += len;
+        }
+        i += 4;
+    }
+
+    while i < nrows {
+        let w = weights[i];
+        let row = &x_rows[i * p..(i + 1) * p];
+        acc0 += w;
+        axpy_unrolled4(s1_out, w, row);
+        add_outer_upper_unrolled4(s2_upper_out, w, row);
+        i += 1;
+    }
+    *s0_out = acc0;
+}
+
+/// 4-row register-tiled symmetric rank-k update accumulating
+/// `s1 += sum_i w_i x_i` and `s2_upper += sum_i w_i x_i x_i^T`
+/// (omitting `s0`) over contiguous row-major `x_rows` (`weights.len() * p`).
+#[inline]
+pub fn accum_batch_s1_s2_upper(
+    x_rows: &[f64],
+    weights: &[f64],
+    p: usize,
+    s1_out: &mut [f64],
+    s2_upper_out: &mut [f64],
+) {
+    let mut dummy_s0 = 0.0;
+    accum_batch_s0_s1_s2_upper(x_rows, weights, p, &mut dummy_s0, s1_out, s2_upper_out);
+}
+
+/// 4-row register-tiled symmetric rank-k update accumulating ONLY
+/// `s2_upper += sum_i w_i x_i x_i^T` over contiguous row-major `x_rows` (`weights.len() * p`).
+///
+/// Optimized for pure Gram / PSD outer-product accumulations (zero `s0`/`s1` traffic).
+#[inline]
+pub fn accum_batch_s2_upper(x_rows: &[f64], weights: &[f64], p: usize, s2_upper_out: &mut [f64]) {
+    let nrows = weights.len();
+    if nrows == 0 || p == 0 {
+        return;
+    }
+    let mut i = 0usize;
+    let full4 = nrows & !3;
+
+    while i < full4 {
+        let w0 = weights[i];
+        let w1 = weights[i + 1];
+        let w2 = weights[i + 2];
+        let w3 = weights[i + 3];
+
+        let r0 = &x_rows[i * p..(i + 1) * p];
+        let r1 = &x_rows[(i + 1) * p..(i + 2) * p];
+        let r2 = &x_rows[(i + 2) * p..(i + 3) * p];
+        let r3 = &x_rows[(i + 3) * p..(i + 4) * p];
+
+        let mut t_idx = 0usize;
+        for j in 0..p {
+            let rx0 = w0 * r0[j];
+            let rx1 = w1 * r1[j];
+            let rx2 = w2 * r2[j];
+            let rx3 = w3 * r3[j];
+            let len = p - j;
+            let dst = &mut s2_upper_out[t_idx..t_idx + len];
+            let k0 = &r0[j..p];
+            let k1 = &r1[j..p];
+            let k2 = &r2[j..p];
+            let k3 = &r3[j..p];
+            let (d_ch, d_rem) = dst.as_chunks_mut::<4>();
+            let (c0, rem0) = k0.as_chunks::<4>();
+            let (c1, rem1) = k1.as_chunks::<4>();
+            let (c2, rem2) = k2.as_chunks::<4>();
+            let (c3, rem3) = k3.as_chunks::<4>();
+            for ((((dc, a0), a1), a2), a3) in d_ch
+                .iter_mut()
+                .zip(c0.iter())
+                .zip(c1.iter())
+                .zip(c2.iter())
+                .zip(c3.iter())
+            {
+                dc[0] += (rx0 * a0[0] + rx1 * a1[0]) + (rx2 * a2[0] + rx3 * a3[0]);
+                dc[1] += (rx0 * a0[1] + rx1 * a1[1]) + (rx2 * a2[1] + rx3 * a3[1]);
+                dc[2] += (rx0 * a0[2] + rx1 * a1[2]) + (rx2 * a2[2] + rx3 * a3[2]);
+                dc[3] += (rx0 * a0[3] + rx1 * a1[3]) + (rx2 * a2[3] + rx3 * a3[3]);
+            }
+            for ((((dv, &a0), &a1), &a2), &a3) in d_rem
+                .iter_mut()
+                .zip(rem0.iter())
+                .zip(rem1.iter())
+                .zip(rem2.iter())
+                .zip(rem3.iter())
+            {
+                *dv += (rx0 * a0 + rx1 * a1) + (rx2 * a2 + rx3 * a3);
+            }
+            t_idx += len;
+        }
+        i += 4;
+    }
+
+    while i < nrows {
+        add_outer_upper_unrolled4(s2_upper_out, weights[i], &x_rows[i * p..(i + 1) * p]);
+        i += 1;
+    }
+}
+
+/// Cache-friendly 4-row-unrolled symmetric Gram accumulation `s2_upper += sum_i w_i x_i x_i^T`
+/// using an internal rectangular tile for `p <= 32` aligned to 4-column SIMD lanes
+/// (eliminating scalar tail loops on every odd `j` row of the upper triangle).
+///
+/// Falls back directly to [`accum_batch_s2_upper`] for `p > 32` or `p % 4 != 0`.
+#[inline]
+pub fn accum_batch_s1_s2_upper_tiled(
+    x_rows: &[f64],
+    weights: &[f64],
+    p: usize,
+    s1_out: &mut [f64],
+    s2_upper_out: &mut [f64],
+) {
+    let nrows = weights.len();
+    if nrows == 0 || p == 0 {
+        return;
+    }
+    if p > 32 || nrows < 4 {
+        accum_batch_s1_s2_upper(x_rows, weights, p, s1_out, s2_upper_out);
+        return;
+    }
+
+    // Pad stride up to multiple of 4 so every column row aligns cleanly to 4-wide SIMD lanes
+    // with ZERO scalar remainder loop iterations. Use a compact 2 KiB stack tile when `p <= 16`.
+    let p_pad = (p + 3) & !3;
+    let mut rect_small = [0.0_f64; 16 * 16];
+    let mut rect_large = if p > 16 {
+        vec![0.0_f64; p * p_pad]
+    } else {
+        Vec::new()
+    };
+    let rect_slice = if p <= 16 {
+        &mut rect_small[..p * p_pad]
+    } else {
+        rect_large.as_mut_slice()
+    };
+
+    let mut i = 0usize;
+    let full4 = nrows & !3;
+    while i < full4 {
+        let w0 = weights[i];
+        let w1 = weights[i + 1];
+        let w2 = weights[i + 2];
+        let w3 = weights[i + 3];
+
+        let r0 = &x_rows[i * p..(i + 1) * p];
+        let r1 = &x_rows[(i + 1) * p..(i + 2) * p];
+        let r2 = &x_rows[(i + 2) * p..(i + 3) * p];
+        let r3 = &x_rows[(i + 3) * p..(i + 4) * p];
+
+        for j in 0..p {
+            let rx0 = w0 * r0[j];
+            let rx1 = w1 * r1[j];
+            let rx2 = w2 * r2[j];
+            let rx3 = w3 * r3[j];
+            s1_out[j] += (rx0 + rx1) + (rx2 + rx3);
+
+            // Start at the 4-element-aligned tile containing column j.
+            let k_start = j & !3;
+            let dst = &mut rect_slice[j * p_pad + k_start..j * p_pad + p];
+            let k0 = &r0[k_start..p];
+            let k1 = &r1[k_start..p];
+            let k2 = &r2[k_start..p];
+            let k3 = &r3[k_start..p];
+            let (d_ch, d_rem) = dst.as_chunks_mut::<4>();
+            let (c0, rem0) = k0.as_chunks::<4>();
+            let (c1, rem1) = k1.as_chunks::<4>();
+            let (c2, rem2) = k2.as_chunks::<4>();
+            let (c3, rem3) = k3.as_chunks::<4>();
+            for ((((dc, a0), a1), a2), a3) in d_ch
+                .iter_mut()
+                .zip(c0.iter())
+                .zip(c1.iter())
+                .zip(c2.iter())
+                .zip(c3.iter())
+            {
+                dc[0] += (rx0 * a0[0] + rx1 * a1[0]) + (rx2 * a2[0] + rx3 * a3[0]);
+                dc[1] += (rx0 * a0[1] + rx1 * a1[1]) + (rx2 * a2[1] + rx3 * a3[1]);
+                dc[2] += (rx0 * a0[2] + rx1 * a1[2]) + (rx2 * a2[2] + rx3 * a3[2]);
+                dc[3] += (rx0 * a0[3] + rx1 * a1[3]) + (rx2 * a2[3] + rx3 * a3[3]);
+            }
+            for ((((dv, &a0), &a1), &a2), &a3) in d_rem
+                .iter_mut()
+                .zip(rem0.iter())
+                .zip(rem1.iter())
+                .zip(rem2.iter())
+                .zip(rem3.iter())
+            {
+                *dv += (rx0 * a0 + rx1 * a1) + (rx2 * a2 + rx3 * a3);
+            }
+        }
+        i += 4;
+    }
+
+    // Flush the aligned rectangular upper triangle into packed `s2_upper_out` once per batch.
+    let mut t_idx = 0usize;
+    for j in 0..p {
+        let len = p - j;
+        let src = &rect_slice[j * p_pad + j..j * p_pad + p];
+        let dst = &mut s2_upper_out[t_idx..t_idx + len];
+        for (dv, &sv) in dst.iter_mut().zip(src.iter()) {
+            *dv += sv;
+        }
+        t_idx += len;
+    }
+
+    while i < nrows {
+        let w = weights[i];
+        let row = &x_rows[i * p..(i + 1) * p];
+        axpy_unrolled4(s1_out, w, row);
+        add_outer_upper_unrolled4(s2_upper_out, w, row);
+        i += 1;
+    }
+}
+
+/// 4-row register-tiled update accumulating `s0 += sum_i w_i` and `s1 += sum_i w_i x_i`.
+#[inline]
+pub fn accum_batch_s0_s1(
+    x_rows: &[f64],
+    weights: &[f64],
+    p: usize,
+    s0_out: &mut f64,
+    s1_out: &mut [f64],
+) {
+    let nrows = weights.len();
+    if nrows == 0 || p == 0 {
+        return;
+    }
+    let mut acc0 = *s0_out;
+    let mut i = 0usize;
+    let full4 = nrows & !3;
+    while i < full4 {
+        let w0 = weights[i];
+        let w1 = weights[i + 1];
+        let w2 = weights[i + 2];
+        let w3 = weights[i + 3];
+        acc0 += (w0 + w1) + (w2 + w3);
+        let r0 = &x_rows[i * p..(i + 1) * p];
+        let r1 = &x_rows[(i + 1) * p..(i + 2) * p];
+        let r2 = &x_rows[(i + 2) * p..(i + 3) * p];
+        let r3 = &x_rows[(i + 3) * p..(i + 4) * p];
+        let (s_ch, s_rem) = s1_out[..p].as_chunks_mut::<4>();
+        let (c0, rem0) = r0.as_chunks::<4>();
+        let (c1, rem1) = r1.as_chunks::<4>();
+        let (c2, rem2) = r2.as_chunks::<4>();
+        let (c3, rem3) = r3.as_chunks::<4>();
+        for ((((sc, a0), a1), a2), a3) in s_ch
+            .iter_mut()
+            .zip(c0.iter())
+            .zip(c1.iter())
+            .zip(c2.iter())
+            .zip(c3.iter())
+        {
+            sc[0] += (w0 * a0[0] + w1 * a1[0]) + (w2 * a2[0] + w3 * a3[0]);
+            sc[1] += (w0 * a0[1] + w1 * a1[1]) + (w2 * a2[1] + w3 * a3[1]);
+            sc[2] += (w0 * a0[2] + w1 * a1[2]) + (w2 * a2[2] + w3 * a3[2]);
+            sc[3] += (w0 * a0[3] + w1 * a1[3]) + (w2 * a2[3] + w3 * a3[3]);
+        }
+        for ((((sv, &a0), &a1), &a2), &a3) in s_rem
+            .iter_mut()
+            .zip(rem0.iter())
+            .zip(rem1.iter())
+            .zip(rem2.iter())
+            .zip(rem3.iter())
+        {
+            *sv += (w0 * a0 + w1 * a1) + (w2 * a2 + w3 * a3);
+        }
+        i += 4;
+    }
+    while i < nrows {
+        let w = weights[i];
+        acc0 += w;
+        axpy_unrolled4(s1_out, w, &x_rows[i * p..(i + 1) * p]);
+        i += 1;
+    }
+    *s0_out = acc0;
+}
+
+/// Computes `(means, scales)` strictly in parallel without allocating a full standardized matrix,
+/// enabling callers to fuse `(x - mean) * inv_scale` directly into cache-sorted buffers.
+pub(crate) fn column_stats_strict_parallel(
+    x: &Matrix,
+    names: &[String],
+    n_threads: usize,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let n = x.nrows();
+    if n == 0 {
+        return Err(CoxphError::EmptyData);
+    }
+    let (means, vars) = column_means_and_variances(x, n_threads);
+    let mut scales = Vec::with_capacity(x.ncols());
+    for (j, &var) in vars.iter().enumerate() {
+        if !var.is_finite() || var <= 0.0 {
+            let col_name = names.get(j).cloned().unwrap_or_else(|| format!("x{j}"));
+            return Err(CoxphError::SingularMatrix {
+                context: format!("constant covariate column '{col_name}'"),
+                min_pivot: var,
+            });
+        }
+        scales.push(var.sqrt());
+    }
+    Ok((means, scales))
 }
 
 /// Resolves an optional thread count (`0` = `std::thread::available_parallelism`, clamped to >= 1).

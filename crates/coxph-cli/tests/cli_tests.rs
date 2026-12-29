@@ -273,6 +273,8 @@ fn cli_bench_reports_timings_and_estimates() {
         "\"cold_fit_ms\":",
         "\"warm_runs_ms\":",
         "\"median_ms\":",
+        "\"scale_ms_median\":",
+        "\"threads_scaling\":",
         "\"km_ms\":",
         "\"rmst_ms\":",
         "\"fine_gray_ms\":",

@@ -1066,6 +1066,7 @@ def main() -> None:
             "numpy": np.__version__,
             "pandas": pd.__version__,
         },
+        "scale_ms_median": float(scale_res["median_ms"]),
         "parity": {**parity_res, "peak_rss_mb": parity_rss},
         "scale": {**scale_res, "peak_rss_mb": scale_rss},
     }
@@ -1075,6 +1076,7 @@ def main() -> None:
 
     summary = {
         "output": str(out_path),
+        "scale_ms_median": round(float(scale_res["median_ms"]), 2),
         "parity_n": parity_res["n_obs"],
         "parity_cox_ms": round(parity_res["median_ms"], 3),
         "parity_fg_ms": round(parity_res.get("fine_gray_ms", 0.0), 3),
