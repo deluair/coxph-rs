@@ -231,6 +231,50 @@ fn run_analysis(
 }
 ```
 
+### Zero-Extra-Crate Wrappers (Python, R & Stata)
+
+After building `coxph-cli` once (`cargo build --release`), Economics and Finance researchers can call the compiled Rust binary directly from Python, R, or Stata with automatic temporary CSV/JSON marshaling and zero extra Rust crates. All three wrappers auto-discover `coxph-cli` via `COXPH_CLI`, `CARGO_TARGET_DIR`, repo-relative `target/release/coxph-cli`, or `PATH`.
+
+- **Python** ([`wrappers/python/coxph_py.py`](wrappers/python/coxph_py.py)) — stdlib + NumPy (accepts NumPy arrays, dicts, or pandas DataFrames via duck typing; returns typed dataclasses with `np.ndarray` fields):
+
+  ```python
+  import sys
+  sys.path.insert(0, "wrappers/python")
+  from coxph_py import fit_cox, fit_fine_gray, kaplan_meier, rmst, schoenfeld_test
+
+  cox = fit_cox(time, event, X, covariates=["x1", "x2"], strata=strata, robust=True)
+  print(cox.summary())          # coefficients, std_errors, robust_std_errors are np.ndarray
+  fg = fit_fine_gray(time, status, X, covariates=["x1", "x2"], cause=1)
+  ```
+
+  Run the bundled doctests or standalone demo:
+
+  ```bash
+  python3 -m doctest -v wrappers/python/coxph_py.py
+  python3 wrappers/python/coxph_py.py
+  ```
+
+- **R** ([`wrappers/r/coxph.R`](wrappers/r/coxph.R)) — fast CSV marshaling via `data.table::fwrite` with a built-in base-R JSON fallback (uses `jsonlite` when installed); returns tidy S3 lists and `data.frame` tables (`coxph_fit`, `coxph_fine_gray`, `coxph_km`, `coxph_cif`, `coxph_rmst`, `coxph_zph`):
+
+  ```r
+  source("wrappers/r/coxph.R")
+  fit <- coxph_fit(df, time = "time", event = "event",
+                   covariates = c("x1", "x2"), strata = "stratum", robust = TRUE)
+  print(fit)
+  fit$table   # tidy data.frame (term, estimate, std.error, robust.se, hazard.ratio, ...)
+  ```
+
+- **Stata** ([`wrappers/stata/coxph.ado`](wrappers/stata/coxph.ado)) — zero SSC dependencies (built-in `export delimited`, `shell`, and Mata JSON parser); supports both explicit `time()`/`event()` and `stset` `_t`/`_d`, posting results to `e()` (`e(b)`, `e(V)`, `e(ll)`, `e(chi2)`, `e(concordance)`, `e(hr)`, `e(robust_se)`) and mirroring summary scalars plus `r(table)` into `r()`:
+
+  ```stata
+  adopath ++ "wrappers/stata"
+  coxph x1 x2, time(time) event(event) strata(stratum) robust hr
+  display "logLik = " e(ll) " | C-index = " e(concordance) " | LR chi2 = " r(chi2)
+
+  * Competing risks (Fine & Gray, cause 1)
+  coxph x1 x2, time(time) status(status) model(fine-gray) cause(1) hr
+  ```
+
 ---
 
 ## Numerical Parity & Local Verification
@@ -326,6 +370,10 @@ coxph-rs/
 │   ├── MATH_SPEC.md            # Complete mathematical specification
 │   ├── DATA_PROVENANCE.md      # Empirical source documentation (CDC USALEEP + CMS SNF)
 │   └── AUDIT_REPORT.md         # Adversarial Reviewer 2 audit & defect fixes
+├── wrappers/
+│   ├── python/coxph_py.py      # Stdlib + NumPy wrapper with doctests & demo
+│   ├── r/coxph.R               # R wrapper (data.table::fwrite + tidy S3/data.frame output)
+│   └── stata/coxph.ado         # Stata .ado command (CSV + shell + Mata JSON -> e()/r())
 └── scripts/
     └── verify.sh               # Local CI gate (no .github/workflows/)
 ```
